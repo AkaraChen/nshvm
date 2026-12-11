@@ -15,8 +15,6 @@ use crate::paths::Paths;
 use crate::version::Version;
 use crate::Result;
 
-const GH_API: &str = "https://api.github.com/repos/longbridge/nsh";
-const GH_DL: &str = "https://github.com/longbridge/nsh/releases/download";
 const GH_MAX_PAGES: usize = 20;
 const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
 
@@ -40,15 +38,27 @@ struct ReleaseEntry {
 }
 
 impl ReleaseSource {
-    pub fn from_env() -> Self {
-        match env::var("NSHVM_RELEASES_BASE") {
-            Ok(b) if !b.trim().is_empty() => Self::parse(b.trim()),
-            _ => Self::Http {
-                api: GH_API.into(),
-                dl: GH_DL.into(),
-                github: true,
-            },
+    pub fn github(owner: &str, repo: &str) -> Self {
+        Self::Http {
+            api: format!("https://api.github.com/repos/{owner}/{repo}"),
+            dl: format!("https://github.com/{owner}/{repo}/releases/download"),
+            github: true,
         }
+    }
+
+    pub fn from_env_or_github(env_key: &str, owner: &str, repo: &str) -> Self {
+        match env::var(env_key) {
+            Ok(b) if !b.trim().is_empty() => Self::parse(b.trim()),
+            _ => Self::github(owner, repo),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_or_github("NSHVM_RELEASES_BASE", "longbridge", "nsh")
+    }
+
+    pub fn self_update_from_env() -> Self {
+        Self::from_env_or_github("NSHVM_SELF_UPDATE_BASE", "AkaraChen", "nshvm")
     }
 
     pub fn parse(base: &str) -> Self {
@@ -123,7 +133,11 @@ impl ReleaseSource {
             .ok_or_else(|| "no valid releases found".into())
     }
 
-    fn open_asset(&self, v: &Version, file: &str) -> Result<Box<dyn Read + Send + Sync>> {
+    pub(crate) fn open_asset(
+        &self,
+        v: &Version,
+        file: &str,
+    ) -> Result<Box<dyn Read + Send + Sync>> {
         match self {
             Self::Http { dl, .. } => http_reader(&format!("{dl}/v{v}/{file}")),
             Self::LocalDir(d) => {
@@ -136,7 +150,7 @@ impl ReleaseSource {
     }
 }
 
-pub fn asset_name_for(os: &str, arch: &str) -> Result<String> {
+pub(crate) fn asset_name_for_prefix(prefix: &str, os: &str, arch: &str) -> Result<String> {
     let (os_p, ext) = match os {
         "macos" => ("macos", "tar.gz"),
         "linux" => ("linux", "tar.gz"),
@@ -148,7 +162,11 @@ pub fn asset_name_for(os: &str, arch: &str) -> Result<String> {
         "aarch64" => "arm64",
         _ => return Err(format!("unsupported platform: {os}/{arch}")),
     };
-    Ok(format!("nsh-{os_p}-{arch_p}.{ext}"))
+    Ok(format!("{prefix}-{os_p}-{arch_p}.{ext}"))
+}
+
+pub fn asset_name_for(os: &str, arch: &str) -> Result<String> {
+    asset_name_for_prefix("nsh", os, arch)
 }
 
 pub fn parse_sha256(text: &str) -> Result<String> {
@@ -256,7 +274,7 @@ fn http_reader(url: &str) -> Result<Box<dyn Read + Send + Sync>> {
         .into_reader())
 }
 
-fn unpack(archive: &Path, dest: &Path, asset: &str) -> Result<()> {
+pub(crate) fn unpack(archive: &Path, dest: &Path, asset: &str) -> Result<()> {
     let f = File::open(archive).map_err(err("open archive"))?;
     if asset.ends_with(".tar.gz") {
         Archive::new(GzDecoder::new(f))
@@ -272,7 +290,7 @@ fn unpack(archive: &Path, dest: &Path, asset: &str) -> Result<()> {
     }
 }
 
-fn unwrap_single_dir(stage: &Path) -> Result<PathBuf> {
+pub(crate) fn unwrap_single_dir(stage: &Path) -> Result<PathBuf> {
     let entries: Vec<PathBuf> = fs::read_dir(stage)
         .map_err(err("stage"))?
         .filter_map(|e| Some(e.ok()?.path()))
@@ -288,7 +306,7 @@ fn unwrap_single_dir(stage: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn ensure_executable(path: &Path) -> Result<()> {
+pub(crate) fn ensure_executable(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut p = fs::metadata(path).map_err(err("stat"))?.permissions();
     p.set_mode(0o755);
@@ -296,6 +314,6 @@ fn ensure_executable(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn ensure_executable(_path: &Path) -> Result<()> {
+pub(crate) fn ensure_executable(_path: &Path) -> Result<()> {
     Ok(())
 }

@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 
 use crate::paths::Paths;
 use crate::release::{download_and_install, ReleaseSource};
+use crate::self_update;
 use crate::version::{read_version_file, resolve_version, Version};
 use crate::Result;
 
@@ -40,6 +41,15 @@ pub enum Command {
     Default { version: Option<String> },
     /// Uninstall an installed nsh version
     Uninstall { version: String },
+    /// Check for or install updates to nshvm itself
+    SelfUpdate {
+        /// Only check whether a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Target a specific nshvm version
+        #[arg(long)]
+        version: Option<String>,
+    },
 }
 
 pub fn execute(
@@ -132,6 +142,9 @@ pub fn execute(
             fs::remove_dir_all(paths.version_dir(&v))
                 .map_err(|e| format!("remove version: {e}"))?;
             Ok(format!("Uninstalled nsh v{v}"))
+        }
+        Command::SelfUpdate { check, version } => {
+            self_update::run_from_env(check, version.as_deref())
         }
     }
 }
