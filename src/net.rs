@@ -6,39 +6,26 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::{anyhow, Context};
+use url::Url;
+
 use crate::config::Config;
 use crate::Result;
 
 const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_GH_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct NetworkConfig {
     pub token: Option<String>,
     pub proxy: Option<String>,
     pub no_gh_auth: bool,
-    pub gh_bin: String,
-    pub gh_timeout: Duration,
+    pub gh_bin: Option<String>,
+    pub gh_timeout: Option<Duration>,
     pub env_http_proxy: Option<String>,
     pub env_https_proxy: Option<String>,
     pub env_all_proxy: Option<String>,
     pub env_no_proxy: Option<String>,
-}
-
-impl Default for NetworkConfig {
-    fn default() -> Self {
-        Self {
-            token: None,
-            proxy: None,
-            no_gh_auth: false,
-            gh_bin: "gh".to_string(),
-            gh_timeout: DEFAULT_GH_TIMEOUT,
-            env_http_proxy: None,
-            env_https_proxy: None,
-            env_all_proxy: None,
-            env_no_proxy: None,
-        }
-    }
 }
 
 impl fmt::Debug for NetworkConfig {
@@ -47,13 +34,7 @@ impl fmt::Debug for NetworkConfig {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("proxy", &self.proxy)
             .field("no_gh_auth", &self.no_gh_auth)
-            .field("gh_bin", &self.gh_bin)
-            .field("gh_timeout", &self.gh_timeout)
-            .field("env_http_proxy", &self.env_http_proxy)
-            .field("env_https_proxy", &self.env_https_proxy)
-            .field("env_all_proxy", &self.env_all_proxy)
-            .field("env_no_proxy", &self.env_no_proxy)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -61,32 +42,21 @@ impl NetworkConfig {
     pub fn from_env_and_cli(
         cli_token: Option<&str>,
         cli_proxy: Option<&str>,
-        file_config: &Config,
+        cfg: &Config,
     ) -> Self {
-        let token = non_empty(cli_token)
-            .or_else(|| env_non_empty("GITHUB_TOKEN"))
-            .or_else(|| env_non_empty("GH_TOKEN"))
-            .or_else(|| non_empty(file_config.token.as_deref()));
-
-        let proxy = non_empty(cli_proxy).or_else(|| non_empty(file_config.proxy.as_deref()));
-
-        let no_gh_auth = env_non_empty("NSHVM_NO_GH_AUTH").is_some_and(|v| {
-            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-        });
-
-        let gh_bin = env_non_empty("NSHVM_GH_BIN").unwrap_or_else(|| "gh".to_string());
-
-        let gh_timeout = env_non_empty("NSHVM_GH_TIMEOUT_MS")
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(DEFAULT_GH_TIMEOUT);
-
         Self {
-            token,
-            proxy,
-            no_gh_auth,
-            gh_bin,
-            gh_timeout,
+            token: non_empty(cli_token)
+                .or_else(|| env_non_empty("GITHUB_TOKEN"))
+                .or_else(|| env_non_empty("GH_TOKEN"))
+                .or_else(|| non_empty(cfg.token.as_deref())),
+            proxy: non_empty(cli_proxy).or_else(|| non_empty(cfg.proxy.as_deref())),
+            no_gh_auth: env_non_empty("NSHVM_NO_GH_AUTH").is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            }),
+            gh_bin: env_non_empty("NSHVM_GH_BIN"),
+            gh_timeout: env_non_empty("NSHVM_GH_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .map(Duration::from_millis),
             env_http_proxy: env_non_empty("HTTP_PROXY").or_else(|| env_non_empty("http_proxy")),
             env_https_proxy: env_non_empty("HTTPS_PROXY").or_else(|| env_non_empty("https_proxy")),
             env_all_proxy: env_non_empty("ALL_PROXY").or_else(|| env_non_empty("all_proxy")),
@@ -94,29 +64,32 @@ impl NetworkConfig {
         }
     }
 
-    pub fn proxy_for_url(&self, url: &str) -> Option<&str> {
+    pub fn proxy_for_url(&self, raw_url: &str) -> Option<&str> {
         if let Some(ref explicit) = self.proxy {
-            return Some(explicit.as_str());
+            return Some(explicit);
         }
-        let Some((scheme, host, port)) = parse_url_scheme_host_port(url) else {
+        let Ok(parsed) = Url::parse(raw_url) else {
             return self.env_all_proxy.as_deref();
         };
-        if let Some(ref no_proxy) = self.env_no_proxy {
-            if matches_no_proxy(no_proxy, &host, port) {
-                return None;
-            }
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        if self
+            .env_no_proxy
+            .as_deref()
+            .is_some_and(|np| matches_no_proxy(np, &host, port))
+        {
+            return None;
         }
-        match scheme.as_str() {
-            "https" => self
-                .env_https_proxy
-                .as_deref()
-                .or(self.env_all_proxy.as_deref()),
-            "http" => self
-                .env_http_proxy
-                .as_deref()
-                .or(self.env_all_proxy.as_deref()),
-            _ => self.env_all_proxy.as_deref(),
+        match parsed.scheme() {
+            "https" => self.env_https_proxy.as_deref(),
+            "http" => self.env_http_proxy.as_deref(),
+            _ => None,
         }
+        .or(self.env_all_proxy.as_deref())
     }
 }
 
@@ -125,9 +98,10 @@ pub struct HttpBody {
     pub content_length: Option<u64>,
 }
 
+#[derive(Default)]
 pub struct HttpClient {
     config: NetworkConfig,
-    /// `None` = not attempted yet; `Some(Some(tok))` = token found; `Some(None)` = unavailable.
+    /// `None` = not attempted; `Some(Some(tok))` = cached; `Some(None)` = unavailable.
     gh_token: Mutex<Option<Option<String>>>,
 }
 
@@ -140,12 +114,6 @@ impl fmt::Debug for HttpClient {
     }
 }
 
-impl Default for HttpClient {
-    fn default() -> Self {
-        Self::new(NetworkConfig::default())
-    }
-}
-
 impl HttpClient {
     pub fn new(config: NetworkConfig) -> Self {
         Self {
@@ -154,124 +122,51 @@ impl HttpClient {
         }
     }
 
-    pub fn config(&self) -> &NetworkConfig {
-        &self.config
-    }
-
     pub fn get_text(&self, url: &str, accept: Option<&str>) -> Result<String> {
-        let resp = self.send_with_rate_limit_fallback(url, accept)?;
-        resp.into_string().map_err(|e| format!("{url}: {e}"))
+        self.send(url, accept)?
+            .into_string()
+            .with_context(|| url.to_string())
     }
 
     pub fn get_reader(&self, url: &str) -> Result<HttpBody> {
-        let resp = self.send_with_rate_limit_fallback(url, None)?;
+        let resp = self.send(url, None)?;
         let content_length = resp
             .header("Content-Length")
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(|s| s.trim().parse().ok());
         Ok(HttpBody {
             reader: resp.into_reader(),
             content_length,
         })
     }
 
-    fn build_agent(&self, url: &str) -> Result<ureq::Agent> {
+    fn send(&self, url: &str, accept: Option<&str>) -> Result<ureq::Response> {
         let mut builder = ureq::AgentBuilder::new();
         if let Some(proxy_url) = self.config.proxy_for_url(url) {
             let proxy = ureq::Proxy::new(proxy_url)
-                .map_err(|e| format!("invalid proxy URL '{proxy_url}': {e}"))?;
+                .with_context(|| format!("invalid proxy URL '{proxy_url}'"))?;
             builder = builder.proxy(proxy);
         }
-        Ok(builder.build())
-    }
+        let agent = builder.build();
 
-    fn current_token(&self) -> (Option<String>, bool) {
-        if let Some(ref t) = self.config.token {
-            return (Some(t.clone()), false);
-        }
-        if let Ok(guard) = self.gh_token.lock() {
-            if let Some(Some(ref t)) = *guard {
-                return (Some(t.clone()), false);
+        let cached_gh = self.gh_token.lock().ok().and_then(|g| g.clone().flatten());
+        let initial_token = self.config.token.clone().or(cached_gh);
+        let is_anon = initial_token.is_none();
+
+        let err = match send_once(&agent, url, accept, initial_token.as_deref()) {
+            Ok(resp) => return Ok(resp),
+            Err(e) => *e,
+        };
+        let (is_rl, primary_err) = classify_error(url, err);
+        if is_rl && is_anon && !self.config.no_gh_auth {
+            if let Some(gh_tok) = self.discover_gh_token() {
+                eprintln!(
+                    "note: GitHub API rate limit reached; retrying with token from `gh auth token`"
+                );
+                return send_once(&agent, url, accept, Some(&gh_tok))
+                    .map_err(|e| classify_error(url, *e).1);
             }
         }
-        (None, true)
-    }
-
-    fn send_once(
-        &self,
-        agent: &ureq::Agent,
-        url: &str,
-        accept: Option<&str>,
-        token: Option<&str>,
-    ) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
-        let mut req = agent.get(url).set("User-Agent", UA);
-        if let Some(a) = accept {
-            req = req.set("Accept", a);
-        }
-        if let Some(t) = token {
-            req = req.set("Authorization", &format!("Bearer {t}"));
-        }
-        req.call().map_err(Box::new)
-    }
-
-    fn send_with_rate_limit_fallback(
-        &self,
-        url: &str,
-        accept: Option<&str>,
-    ) -> Result<ureq::Response> {
-        let agent = self.build_agent(url)?;
-        let (initial_token, is_anonymous) = self.current_token();
-
-        match self.send_once(&agent, url, accept, initial_token.as_deref()) {
-            Ok(resp) => Ok(resp),
-            Err(err) => match *err {
-                ureq::Error::Status(status, resp) => {
-                    let remaining = resp
-                        .header("x-ratelimit-remaining")
-                        .map(|s| s.trim().to_string());
-                    let reset = resp
-                        .header("x-ratelimit-reset")
-                        .map(|s| s.trim().to_string());
-                    let body = resp.into_string().unwrap_or_default();
-
-                    if is_rate_limit(status, remaining.as_deref(), &body) {
-                        if is_anonymous && !self.config.no_gh_auth {
-                            if let Some(gh_tok) = self.discover_gh_token() {
-                                eprintln!(
-                                    "note: GitHub API rate limit reached; retrying with token from `gh auth token`"
-                                );
-                                return match self.send_once(&agent, url, accept, Some(&gh_tok)) {
-                                    Ok(retry_resp) => Ok(retry_resp),
-                                    Err(retry_err) => match *retry_err {
-                                        ureq::Error::Status(st, r) => {
-                                            let r_rem = r
-                                                .header("x-ratelimit-remaining")
-                                                .map(|s| s.trim().to_string());
-                                            let r_reset = r
-                                                .header("x-ratelimit-reset")
-                                                .map(|s| s.trim().to_string());
-                                            let r_body = r.into_string().unwrap_or_default();
-                                            if is_rate_limit(st, r_rem.as_deref(), &r_body) {
-                                                Err(format_rate_limit_error(
-                                                    url,
-                                                    st,
-                                                    r_reset.as_deref(),
-                                                ))
-                                            } else {
-                                                Err(format!("{url}: status code {st}"))
-                                            }
-                                        }
-                                        ureq::Error::Transport(t) => Err(format!("{url}: {t}")),
-                                    },
-                                };
-                            }
-                        }
-                        return Err(format_rate_limit_error(url, status, reset.as_deref()));
-                    }
-                    Err(format!("{url}: status code {status}"))
-                }
-                ureq::Error::Transport(t) => Err(format!("{url}: {t}")),
-            },
-        }
+        Err(primary_err)
     }
 
     fn discover_gh_token(&self) -> Option<String> {
@@ -279,9 +174,52 @@ impl HttpClient {
         if let Some(ref cached) = *guard {
             return cached.clone();
         }
-        let discovered = run_gh_auth_token(&self.config.gh_bin, self.config.gh_timeout);
+        let bin = self.config.gh_bin.as_deref().unwrap_or("gh");
+        let timeout = self.config.gh_timeout.unwrap_or(DEFAULT_GH_TIMEOUT);
+        let discovered = run_gh_auth_token(bin, timeout);
         *guard = Some(discovered.clone());
         discovered
+    }
+}
+
+fn send_once(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: Option<&str>,
+    token: Option<&str>,
+) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+    let mut req = agent.get(url).set("User-Agent", UA);
+    if let Some(a) = accept {
+        req = req.set("Accept", a);
+    }
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    req.call().map_err(Box::new)
+}
+
+fn classify_error(url: &str, err: ureq::Error) -> (bool, anyhow::Error) {
+    match err {
+        ureq::Error::Status(status, resp) => {
+            let remaining = resp
+                .header("x-ratelimit-remaining")
+                .map(str::trim)
+                .map(str::to_string);
+            let reset = resp
+                .header("x-ratelimit-reset")
+                .map(str::trim)
+                .map(str::to_string);
+            let body = resp.into_string().unwrap_or_default();
+            if matches!(status, 403 | 429)
+                && (remaining.as_deref() == Some("0")
+                    || body.to_ascii_lowercase().contains("rate limit exceeded"))
+            {
+                (true, format_rate_limit_error(url, status, reset.as_deref()))
+            } else {
+                (false, anyhow!("{url}: status code {status}"))
+            }
+        }
+        ureq::Error::Transport(t) => (false, anyhow!("{url}: {t}")),
     }
 }
 
@@ -293,30 +231,17 @@ fn run_gh_auth_token(gh_bin: &str, timeout: Duration) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
+            Ok(Some(st)) if st.success() => {
                 let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                let tok = out.trim().to_string();
-                return (!tok.is_empty()).then_some(tok);
+                let _ = child.stdout.take()?.read_to_string(&mut out);
+                return non_empty(Some(&out));
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -325,40 +250,30 @@ fn run_gh_auth_token(gh_bin: &str, timeout: Duration) -> Option<String> {
     }
 }
 
-fn is_rate_limit(status: u16, remaining: Option<&str>, body: &str) -> bool {
-    if status != 403 && status != 429 {
-        return false;
-    }
-    if remaining == Some("0") {
-        return true;
-    }
-    body.to_ascii_lowercase().contains("rate limit exceeded")
-}
-
-fn format_rate_limit_error(url: &str, status: u16, reset: Option<&str>) -> String {
-    let mut msg = format!("{url}: GitHub API rate limit exceeded (HTTP {status})");
-    if let Some(raw_reset) = reset.filter(|s| !s.is_empty()) {
-        if let Ok(ts) = raw_reset.parse::<u64>() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if ts > now {
-                msg.push_str(&format!(
-                    "; rate limit resets at Unix timestamp {ts} (in {}s)",
-                    ts - now
-                ));
-            } else {
-                msg.push_str(&format!("; rate limit reset timestamp: {ts}"));
+fn format_rate_limit_error(url: &str, status: u16, reset: Option<&str>) -> anyhow::Error {
+    let reset_note = match reset.filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(ts) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if ts > now {
+                    format!(
+                        "; rate limit resets at Unix timestamp {ts} (in {}s)",
+                        ts - now
+                    )
+                } else {
+                    format!("; rate limit reset timestamp: {ts}")
+                }
             }
-        } else {
-            msg.push_str(&format!("; rate limit reset: {raw_reset}"));
-        }
-    }
-    msg.push_str(
-        ". Configure a token via --token, GITHUB_TOKEN, GH_TOKEN, or config.toml to increase limits.",
-    );
-    msg
+            Err(_) => format!("; rate limit reset: {raw}"),
+        },
+        None => String::new(),
+    };
+    anyhow!(
+        "{url}: GitHub API rate limit exceeded (HTTP {status}){reset_note}. \
+         Configure a token via --token, GITHUB_TOKEN, GH_TOKEN, or config.toml to increase limits."
+    )
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -368,79 +283,32 @@ fn non_empty(v: Option<&str>) -> Option<String> {
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
-    env::var(key).ok().and_then(|v| {
-        let t = v.trim();
-        (!t.is_empty()).then(|| t.to_string())
-    })
-}
-
-fn parse_url_scheme_host_port(url: &str) -> Option<(String, String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next()?;
-    let default_port = match scheme.as_str() {
-        "https" => 443,
-        "http" => 80,
-        _ => 0,
-    };
-    if let Some(after_open) = hostport.strip_prefix('[') {
-        let (host, tail) = after_open.split_once(']')?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        Some((scheme, host.to_ascii_lowercase(), port))
-    } else if let Some((host, port_str)) = hostport.rsplit_once(':') {
-        let port = port_str.parse::<u16>().unwrap_or(default_port);
-        Some((scheme, host.to_ascii_lowercase(), port))
-    } else {
-        Some((scheme, hostport.to_ascii_lowercase(), default_port))
-    }
+    env::var(key).ok().and_then(|v| non_empty(Some(&v)))
 }
 
 fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
-    let host = host.to_ascii_lowercase();
-    for raw in no_proxy.split(',') {
+    no_proxy.split(',').any(|raw| {
         let entry = raw.trim().to_ascii_lowercase();
-        if entry.is_empty() {
-            continue;
-        }
         if entry == "*" {
             return true;
         }
-        let (pat_host, pat_port) = if let Some(after_open) = entry.strip_prefix('[') {
-            if let Some((h, tail)) = after_open.split_once(']') {
+        let (pat_host, pat_port) =
+            if let Some((h, tail)) = entry.strip_prefix('[').and_then(|s| s.split_once(']')) {
                 (
                     h,
                     tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
                 )
+            } else if let Some((h, p)) = entry
+                .rsplit_once(':')
+                .filter(|(_, p)| p.parse::<u16>().is_ok())
+            {
+                (h, p.parse().ok())
             } else {
                 (entry.as_str(), None)
-            }
-        } else if let Some((h, p)) = entry.rsplit_once(':') {
-            if let Ok(parsed) = p.parse::<u16>() {
-                (h, Some(parsed))
-            } else {
-                (entry.as_str(), None)
-            }
-        } else {
-            (entry.as_str(), None)
-        };
-
-        if let Some(pp) = pat_port {
-            if pp != port {
-                continue;
-            }
-        }
-
+            };
         let pat = pat_host.trim_start_matches('.');
-        if pat.is_empty() {
-            continue;
-        }
-        if host == pat || host.ends_with(&format!(".{pat}")) {
-            return true;
-        }
-    }
-    false
+        !pat.is_empty()
+            && pat_port.is_none_or(|p| p == port)
+            && (host == pat || host.ends_with(&format!(".{pat}")))
+    })
 }
