@@ -11,11 +11,15 @@ use flate2::{write::GzEncoder, Compression};
 use nshvm::paths::Paths;
 use nshvm::release::{asset_name_for, download_and_install, sha256_file, ReleaseSource};
 use nshvm::self_update;
+use nshvm::shell::{
+    remove_rc_block, render_rc_block, upsert_rc_block, Shell, BLOCK_END, BLOCK_START,
+};
 use nshvm::version::{find_version_file, resolve_version, Version, VersionSource};
 use tempfile::TempDir;
 
 struct Fixture {
     tmp: TempDir,
+    home: PathBuf,
     data: PathBuf,
     config: PathBuf,
     releases: PathBuf,
@@ -26,9 +30,12 @@ impl Fixture {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let p = tmp.path();
+        let home = p.join("home");
         let work = p.join("work/sub");
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&work).unwrap();
         Self {
+            home,
             data: p.join("data"),
             config: p.join("config"),
             releases: p.join("releases"),
@@ -37,18 +44,29 @@ impl Fixture {
         }
     }
 
-    fn run(&self, args: &[&str], env_ver: Option<&str>) -> Output {
+    fn cmd(&self, args: &[&str], env_ver: Option<&str>) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_nshvm"));
         cmd.args(args)
             .current_dir(&self.work)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("NSHVM_DATA_DIR", &self.data)
             .env("NSHVM_CONFIG_DIR", &self.config)
             .env("NSHVM_RELEASES_BASE", &self.releases)
-            .env_remove("NSH_VERSION");
+            .env_remove("NSH_VERSION")
+            .env_remove("NSHVM_MULTISHELL_PATH")
+            .env_remove("ZDOTDIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("SHELL")
+            .env_remove("PSModulePath");
         if let Some(v) = env_ver {
             cmd.env("NSH_VERSION", v);
         }
-        cmd.output().unwrap()
+        cmd
+    }
+
+    fn run(&self, args: &[&str], env_ver: Option<&str>) -> Output {
+        self.cmd(args, env_ver).output().unwrap()
     }
 }
 
@@ -687,4 +705,353 @@ fn self_update_sha256_mismatch_rejects_and_preserves_original_binary() {
         1,
         "unexpected files in bin_dir: {remaining:?}"
     );
+}
+
+#[test]
+fn env_script_output_all_shells_with_and_without_use_on_cd() {
+    let f = Fixture::new();
+    write_fake_release(&f.releases, "0.9.0", false);
+    assert!(f.run(&["install", "0.9.0"], None).status.success());
+    assert!(f.run(&["default", "0.9.0"], None).status.success());
+
+    let multishells_prefix = f.data.join("multishells").display().to_string();
+
+    // Bash without --use-on-cd
+    let bash = f.run(&["env", "--shell", "bash"], None);
+    assert!(bash.status.success(), "stderr: {}", text(&bash.stderr));
+    let bash_out = text(&bash.stdout);
+    assert!(bash_out.contains("export PATH='"));
+    assert!(bash_out.contains(&multishells_prefix));
+    assert!(bash_out.contains("export NSHVM_MULTISHELL_PATH='"));
+    assert!(!bash_out.contains("__nshvm_use_on_cd"));
+    assert!(!bash_out.contains("builtin cd"));
+
+    // Bash with --use-on-cd
+    let bash_cd = f.run(&["env", "--shell", "bash", "--use-on-cd"], None);
+    assert!(bash_cd.status.success());
+    let bash_cd_out = text(&bash_cd.stdout);
+    assert!(bash_cd_out.contains("export PATH='"));
+    assert!(bash_cd_out.contains("__nshvm_use_on_cd()"));
+    assert!(bash_cd_out.contains("builtin cd \"$@\""));
+    assert!(bash_cd_out.contains(".nsh_version"));
+    assert!(bash_cd_out.contains("nshvm use --silent-if-unchanged"));
+
+    // Zsh without --use-on-cd
+    let zsh = f.run(&["env", "--shell", "zsh"], None);
+    assert!(zsh.status.success());
+    let zsh_out = text(&zsh.stdout);
+    assert!(zsh_out.contains("export PATH='"));
+    assert!(zsh_out.contains("export NSHVM_MULTISHELL_PATH='"));
+    assert!(!zsh_out.contains("chpwd_functions"));
+
+    // Zsh with --use-on-cd
+    let zsh_cd = f.run(&["env", "--shell", "zsh", "--use-on-cd"], None);
+    assert!(zsh_cd.status.success());
+    let zsh_cd_out = text(&zsh_cd.stdout);
+    assert!(zsh_cd_out.contains("_nshvm_autoload_hook()"));
+    assert!(zsh_cd_out.contains("chpwd_functions+=(_nshvm_autoload_hook)"));
+    assert!(zsh_cd_out.contains(".nsh_version"));
+    assert!(zsh_cd_out.contains("nshvm use --silent-if-unchanged"));
+
+    // Fish without --use-on-cd
+    let fish = f.run(&["env", "--shell", "fish"], None);
+    assert!(fish.status.success());
+    let fish_out = text(&fish.stdout);
+    assert!(fish_out.contains("set -gx PATH '"));
+    assert!(fish_out.contains("set -gx NSHVM_MULTISHELL_PATH '"));
+    assert!(!fish_out.contains("--on-variable PWD"));
+
+    // Fish with --use-on-cd
+    let fish_cd = f.run(&["env", "--shell", "fish", "--use-on-cd"], None);
+    assert!(fish_cd.status.success());
+    let fish_cd_out = text(&fish_cd.stdout);
+    assert!(fish_cd_out.contains("--on-variable PWD"));
+    assert!(fish_cd_out.contains("test -f .nsh_version"));
+    assert!(fish_cd_out.contains("nshvm use --silent-if-unchanged"));
+
+    // PowerShell without --use-on-cd (also verify pwsh alias)
+    let ps = f.run(&["env", "--shell", "powershell"], None);
+    assert!(ps.status.success());
+    let ps_out = text(&ps.stdout);
+    assert!(ps_out.contains("$env:PATH = '"));
+    assert!(ps_out.contains("[System.IO.Path]::PathSeparator"));
+    assert!(ps_out.contains("$env:NSHVM_MULTISHELL_PATH = '"));
+    assert!(!ps_out.contains("Set-LocationWithNshvm"));
+
+    let pwsh_cd = f.run(&["env", "--shell", "pwsh", "--use-on-cd"], None);
+    assert!(pwsh_cd.status.success());
+    let pwsh_cd_out = text(&pwsh_cd.stdout);
+    assert!(pwsh_cd_out.contains("function Set-LocationWithNshvm"));
+    assert!(pwsh_cd_out.contains("Microsoft.PowerShell.Management\\Set-Location"));
+    assert!(pwsh_cd_out.contains("Set-Alias -Name cd -Value Set-LocationWithNshvm"));
+    assert!(pwsh_cd_out.contains(".nsh_version"));
+    assert!(pwsh_cd_out.contains("nshvm use --silent-if-unchanged"));
+
+    // Auto-detection from SHELL env var and error when undetectable
+    let auto_zsh = f
+        .cmd(&["env"], None)
+        .env("SHELL", "/usr/bin/zsh")
+        .output()
+        .unwrap();
+    assert!(auto_zsh.status.success());
+    assert!(text(&auto_zsh.stdout).contains("export NSHVM_MULTISHELL_PATH='"));
+
+    let auto_fish = f
+        .cmd(&["env", "--use-on-cd"], None)
+        .env("SHELL", "/usr/local/bin/fish")
+        .output()
+        .unwrap();
+    assert!(auto_fish.status.success());
+    assert!(text(&auto_fish.stdout).contains("--on-variable PWD"));
+
+    let auto_ps = f
+        .cmd(&["env"], None)
+        .env("PSModulePath", "/fake/modules")
+        .output()
+        .unwrap();
+    assert!(auto_ps.status.success());
+    assert!(text(&auto_ps.stdout).contains("$env:NSHVM_MULTISHELL_PATH"));
+
+    let no_shell = f.run(&["env"], None);
+    assert!(!no_shell.status.success());
+    assert!(text(&no_shell.stderr).contains("--shell"));
+}
+
+#[test]
+fn env_creates_multishell_symlink_and_succeeds_without_installed_version() {
+    let f = Fixture::new();
+
+    // Works even before any version is installed or configured
+    let empty_env = f.run(&["env", "--shell", "bash"], None);
+    assert!(empty_env.status.success());
+
+    // After installing and setting default, env links multishell path to installed bin dir
+    write_fake_release(&f.releases, "0.9.0", false);
+    assert!(f.run(&["install", "0.9.0"], None).status.success());
+    assert!(f.run(&["default", "0.9.0"], None).status.success());
+
+    let out = f.run(&["env", "--shell", "bash"], None);
+    assert!(out.status.success());
+    let stdout = text(&out.stdout);
+    let ms_line = stdout
+        .lines()
+        .find(|l| l.starts_with("export NSHVM_MULTISHELL_PATH='"))
+        .unwrap();
+    let ms_path = ms_line
+        .trim_start_matches("export NSHVM_MULTISHELL_PATH='")
+        .trim_end_matches('\'');
+    let target = fs::read_link(ms_path).unwrap();
+    assert_eq!(target, f.data.join("versions/0.9.0"));
+}
+
+#[test]
+fn init_setup_idempotency_preserves_user_content_dry_run_and_uninstall() {
+    let f = Fixture::new();
+    let bashrc = f.home.join(".bashrc");
+    let original = "# my custom bashrc\nexport EDITOR=vim\nalias ll='ls -la'\n";
+    fs::write(&bashrc, original).unwrap();
+
+    // --dry-run does not modify the file
+    let dry = f.run(&["init", "--shell", "bash", "--dry-run"], None);
+    assert!(dry.status.success(), "stderr: {}", text(&dry.stderr));
+    assert!(text(&dry.stdout).contains("[dry-run]"));
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), original);
+
+    // First init appends managed block while keeping original content intact
+    let first = f.run(&["init", "--shell", "bash"], None);
+    assert!(first.status.success(), "stderr: {}", text(&first.stderr));
+    let after_first = fs::read_to_string(&bashrc).unwrap();
+    assert!(after_first.starts_with(original));
+    assert_eq!(after_first.matches(BLOCK_START).count(), 1);
+    assert_eq!(after_first.matches(BLOCK_END).count(), 1);
+    assert!(after_first.contains(r#"eval "$(nshvm env --shell bash)""#));
+
+    // Re-running init (and `setup` alias) is strictly idempotent
+    let second = f.run(&["setup", "--shell", "bash"], None);
+    assert!(second.status.success());
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), after_first);
+
+    // Enabling --use-on-cd updates the existing block in place without duplicating
+    let with_cd = f.run(&["init", "--shell", "bash", "--use-on-cd"], None);
+    assert!(with_cd.status.success());
+    let after_cd = fs::read_to_string(&bashrc).unwrap();
+    assert_eq!(after_cd.matches(BLOCK_START).count(), 1);
+    assert_eq!(after_cd.matches(BLOCK_END).count(), 1);
+    assert!(after_cd.contains(r#"eval "$(nshvm env --shell bash --use-on-cd)""#));
+    assert!(after_cd.contains("export EDITOR=vim"));
+    assert!(after_cd.contains("alias ll='ls -la'"));
+
+    // --dry-run --uninstall leaves file intact
+    let dry_un = f.run(
+        &["init", "--shell", "bash", "--uninstall", "--dry-run"],
+        None,
+    );
+    assert!(dry_un.status.success());
+    assert!(text(&dry_un.stdout).contains("[dry-run]"));
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), after_cd);
+
+    // --uninstall removes the block and restores original content
+    let un = f.run(&["init", "--shell", "bash", "--uninstall"], None);
+    assert!(un.status.success());
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), original);
+
+    // Repeating --uninstall is a safe no-op
+    let un2 = f.run(&["init", "--shell", "bash", "--uninstall"], None);
+    assert!(un2.status.success());
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), original);
+}
+
+#[test]
+fn init_targets_all_four_shells_in_isolated_temp_home() {
+    let f = Fixture::new();
+
+    // Zsh via auto-detection from SHELL
+    let zsh_res = f
+        .cmd(&["init", "--use-on-cd"], None)
+        .env("SHELL", "/bin/zsh")
+        .output()
+        .unwrap();
+    assert!(
+        zsh_res.status.success(),
+        "stderr: {}",
+        text(&zsh_res.stderr)
+    );
+    let zshrc = f.home.join(".zshrc");
+    let zsh_content = fs::read_to_string(&zshrc).unwrap();
+    assert!(zsh_content.contains(BLOCK_START));
+    assert!(zsh_content.contains(r#"eval "$(nshvm env --shell zsh --use-on-cd)""#));
+
+    // Fish creates parent directories under isolated temp HOME
+    let fish_dry = f.run(&["init", "--shell", "fish", "--dry-run"], None);
+    assert!(fish_dry.status.success());
+    let fish_rc = f.home.join(".config/fish/config.fish");
+    assert!(!fish_rc.exists(), "dry-run must not create rc file");
+
+    let fish_res = f.run(&["init", "--shell", "fish", "--use-on-cd"], None);
+    assert!(fish_res.status.success());
+    let fish_content = fs::read_to_string(&fish_rc).unwrap();
+    assert!(fish_content.contains("nshvm env --shell fish --use-on-cd | source"));
+    assert_eq!(fish_content.matches(BLOCK_START).count(), 1);
+
+    // PowerShell profile under isolated temp HOME
+    let ps_res = f.run(&["setup", "--shell", "powershell", "--use-on-cd"], None);
+    assert!(ps_res.status.success());
+    let ps_rc = if cfg!(windows) {
+        f.home
+            .join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1")
+    } else {
+        f.home
+            .join(".config/powershell/Microsoft.PowerShell_profile.ps1")
+    };
+    let ps_content = fs::read_to_string(&ps_rc).unwrap();
+    assert!(ps_content
+        .contains("nshvm env --shell powershell --use-on-cd | Out-String | Invoke-Expression"));
+}
+
+#[test]
+fn rc_block_preserves_surrounding_lines_and_rejects_malformed_markers() {
+    let block = render_rc_block(Shell::Bash, true);
+    let existing = format!(
+        "# before\nexport A=1\n\n{BLOCK_START}\neval \"$(nshvm env --shell bash)\"\n{BLOCK_END}\n\n# after\nexport B=2\n"
+    );
+    let updated = upsert_rc_block(&existing, &block).unwrap();
+    assert!(updated.contains("# before\nexport A=1\n"));
+    assert!(updated.contains("# after\nexport B=2\n"));
+    assert!(updated.contains("--use-on-cd"));
+    assert_eq!(updated.matches(BLOCK_START).count(), 1);
+
+    let (cleaned, removed) = remove_rc_block(&updated).unwrap();
+    assert!(removed);
+    assert!(!cleaned.contains(BLOCK_START));
+    assert!(!cleaned.contains(BLOCK_END));
+    assert!(cleaned.contains("# before\nexport A=1"));
+    assert!(cleaned.contains("# after\nexport B=2"));
+
+    let malformed = format!("# broken\n{BLOCK_START}\neval \"$(nshvm env)\"\n");
+    assert!(upsert_rc_block(&malformed, &block).is_err());
+    assert!(remove_rc_block(&malformed).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn real_bash_and_zsh_cd_hooks_switch_nsh_version() {
+    let f = Fixture::new();
+    write_fake_release(&f.releases, "0.8.0", false);
+    write_fake_release(&f.releases, "0.9.0", false);
+    assert!(f.run(&["install", "0.8.0"], None).status.success());
+    assert!(f.run(&["install", "0.9.0"], None).status.success());
+    assert!(f.run(&["default", "0.8.0"], None).status.success());
+
+    let proj_a = f.tmp.path().join("proj_a");
+    let proj_b = f.tmp.path().join("proj_b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    fs::write(proj_a.join(".nsh_version"), "0.9.0\n").unwrap();
+    fs::write(proj_b.join(".nsh_version"), "0.8.0\n").unwrap();
+
+    let nshvm_dir = Path::new(env!("CARGO_BIN_EXE_nshvm")).parent().unwrap();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", nshvm_dir.display());
+
+    for (shell_bin, shell_arg, extra_flags) in [
+        ("bash", "bash", vec!["-c"]),
+        ("zsh", "zsh", vec!["-f", "-c"]),
+    ] {
+        if Command::new(shell_bin).arg("--version").output().is_err() {
+            continue;
+        }
+        let script = format!(
+            r#"set -e
+eval "$(nshvm env --shell {shell_arg} --use-on-cd)"
+echo "INIT:$(nsh)"
+cd '{}'
+echo "A:$(nsh)"
+OUT_SAME="$(cd .)"
+echo "SAME:$OUT_SAME"
+cd '{}'
+echo "B:$(nsh)"
+"#,
+            proj_a.display(),
+            proj_b.display()
+        );
+
+        let mut cmd = Command::new(shell_bin);
+        for flag in extra_flags {
+            cmd.arg(flag);
+        }
+        let out = cmd
+            .arg(&script)
+            .current_dir(&f.work)
+            .env("HOME", &f.home)
+            .env("PATH", &test_path)
+            .env("NSHVM_DATA_DIR", &f.data)
+            .env("NSHVM_CONFIG_DIR", &f.config)
+            .env_remove("NSH_VERSION")
+            .env_remove("NSHVM_MULTISHELL_PATH")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell_bin} failed: stdout={} stderr={}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        let stdout = text(&out.stdout);
+        assert!(
+            stdout.contains("INIT:nsh 0.8.0"),
+            "{shell_bin} stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("A:nsh 0.9.0"),
+            "{shell_bin} stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SAME:\n") || stdout.ends_with("SAME:"),
+            "{shell_bin} stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("B:nsh 0.8.0"),
+            "{shell_bin} stdout:\n{stdout}"
+        );
+    }
 }
