@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use semver::VersionReq;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tar::Archive;
@@ -28,13 +29,53 @@ pub enum ReleaseSource {
     LocalDir(PathBuf),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: Version,
+    pub is_lts: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LtsField {
+    Bool(bool),
+    Name(String),
+}
+
+impl LtsField {
+    fn is_lts(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Name(s) => !s.trim().is_empty(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ReleaseEntry {
     tag_name: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    lts: Option<LtsField>,
+}
+
+impl ReleaseEntry {
+    fn is_lts(&self) -> bool {
+        if self.lts.as_ref().is_some_and(LtsField::is_lts) {
+            return true;
+        }
+        if let Some(name) = &self.name {
+            return name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok.eq_ignore_ascii_case("lts"));
+        }
+        false
+    }
 }
 
 impl ReleaseSource {
@@ -75,6 +116,14 @@ impl ReleaseSource {
     }
 
     pub fn fetch_releases(&self, limit: usize) -> Result<Vec<Version>> {
+        Ok(self
+            .fetch_release_infos(limit)?
+            .into_iter()
+            .map(|r| r.version)
+            .collect())
+    }
+
+    pub fn fetch_release_infos(&self, limit: usize) -> Result<Vec<ReleaseInfo>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -83,7 +132,7 @@ impl ReleaseSource {
                 api, github: true, ..
             } => {
                 let per_page = limit.clamp(30, 100);
-                let mut versions = Vec::with_capacity(limit);
+                let mut versions = Vec::new();
                 for page in 1..=GH_MAX_PAGES {
                     let url = format!("{api}/releases?per_page={per_page}&page={page}");
                     let body = http_text(&url)?;
@@ -92,8 +141,9 @@ impl ReleaseSource {
                     let raw_len = list.len();
                     for r in list {
                         if !r.draft && !r.prerelease {
-                            if let Ok(v) = Version::parse(&r.tag_name) {
-                                versions.push(v);
+                            let is_lts = r.is_lts();
+                            if let Ok(version) = Version::parse(&r.tag_name) {
+                                versions.push(ReleaseInfo { version, is_lts });
                                 if versions.len() >= limit {
                                     return Ok(versions);
                                 }
@@ -118,6 +168,10 @@ impl ReleaseSource {
         }
     }
 
+    pub fn fetch_all_release_infos(&self) -> Result<Vec<ReleaseInfo>> {
+        self.fetch_release_infos(usize::MAX)
+    }
+
     pub fn fetch_latest(&self) -> Result<Version> {
         if let Self::Http {
             api, github: true, ..
@@ -127,10 +181,32 @@ impl ReleaseSource {
             let e: ReleaseEntry = serde_json::from_str(&body).map_err(err("latest JSON"))?;
             return Version::parse(&e.tag_name);
         }
-        self.fetch_releases(1)?
+        self.fetch_all_release_infos()?
             .into_iter()
-            .next()
+            .map(|r| r.version)
+            .max()
             .ok_or_else(|| "no valid releases found".into())
+    }
+
+    pub fn fetch_lts(&self) -> Result<Version> {
+        let infos = self.fetch_all_release_infos()?;
+        if let Some(v) = infos.iter().filter(|r| r.is_lts).map(|r| r.version).max() {
+            return Ok(v);
+        }
+        infos
+            .into_iter()
+            .map(|r| r.version)
+            .max()
+            .ok_or_else(|| "no valid releases found".into())
+    }
+
+    pub fn fetch_matching(&self, req: &VersionReq) -> Result<Option<Version>> {
+        let infos = self.fetch_all_release_infos()?;
+        Ok(infos
+            .into_iter()
+            .map(|r| r.version)
+            .filter(|v| req.matches(&v.to_semver()))
+            .max())
     }
 
     pub(crate) fn open_asset(
@@ -242,12 +318,17 @@ pub fn download_and_install(
     Ok(bin_dir)
 }
 
-fn parse_stable_releases(body: &str, limit: usize) -> Result<Vec<Version>> {
+fn parse_stable_releases(body: &str, limit: usize) -> Result<Vec<ReleaseInfo>> {
     let list: Vec<ReleaseEntry> = serde_json::from_str(body).map_err(err("releases JSON"))?;
     Ok(list
         .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(|r| Version::parse(&r.tag_name).ok())
+        .filter_map(|r| {
+            let is_lts = r.is_lts();
+            Version::parse(&r.tag_name)
+                .ok()
+                .map(|version| ReleaseInfo { version, is_lts })
+        })
         .take(limit)
         .collect())
 }

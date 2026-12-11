@@ -14,7 +14,9 @@ use nshvm::self_update;
 use nshvm::shell::{
     remove_rc_block, render_rc_block, upsert_rc_block, Shell, BLOCK_END, BLOCK_START,
 };
-use nshvm::version::{find_version_file, resolve_version, Version, VersionSource};
+use nshvm::version::{
+    find_version_file, highest_matching, resolve_version, Version, VersionSource, VersionSpec,
+};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -1054,4 +1056,368 @@ echo "B:$(nsh)"
             "{shell_bin} stdout:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn version_spec_parsing_and_range_matching() {
+    assert_eq!(
+        VersionSpec::parse("0.9.0").unwrap(),
+        VersionSpec::Exact(Version::parse("0.9.0").unwrap())
+    );
+    assert_eq!(
+        VersionSpec::parse("v0.9.0").unwrap(),
+        VersionSpec::Exact(Version::parse("0.9.0").unwrap())
+    );
+    assert_eq!(VersionSpec::parse("latest").unwrap(), VersionSpec::Latest);
+    assert_eq!(VersionSpec::parse("LATEST").unwrap(), VersionSpec::Latest);
+    assert_eq!(VersionSpec::parse("lts").unwrap(), VersionSpec::Lts);
+    assert_eq!(VersionSpec::parse("LTS").unwrap(), VersionSpec::Lts);
+    assert_eq!(
+        VersionSpec::parse("prod").unwrap(),
+        VersionSpec::Alias("prod".to_string())
+    );
+    assert_eq!(
+        VersionSpec::parse("v-prod").unwrap(),
+        VersionSpec::Alias("v-prod".to_string())
+    );
+
+    let versions: Vec<Version> = ["0.7.0", "0.8.0", "0.8.2", "0.9.0", "0.9.3", "1.0.0"]
+        .into_iter()
+        .map(|s| Version::parse(s).unwrap())
+        .collect();
+
+    for (raw, want) in [
+        ("^0.8", "0.8.2"),
+        ("~0.8.0", "0.8.2"),
+        ("0.8", "0.8.2"),
+        ("v0.9", "0.9.3"),
+        ("0.9", "0.9.3"),
+        (">=0.8.0 <0.9.0", "0.8.2"),
+        (">= 0.8.0 < 0.8.2", "0.8.0"),
+        (">=0.8.0, <0.9.3", "0.9.0"),
+        ("1", "1.0.0"),
+    ] {
+        let VersionSpec::Range { req, .. } = VersionSpec::parse(raw).unwrap() else {
+            panic!("expected range for '{raw}'");
+        };
+        assert_eq!(
+            highest_matching(&versions, &req),
+            Some(Version::parse(want).unwrap()),
+            "range '{raw}'"
+        );
+    }
+
+    for bad in [
+        "", " ", "0.9.0.1", "^", ">=", "foo/bar", "../etc", "0.8\n0.9",
+    ] {
+        assert!(
+            VersionSpec::parse(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn alias_crud_persistence_and_resolution_across_commands() {
+    let f = Fixture::new();
+    write_fake_release(&f.releases, "0.8.0", false);
+    write_fake_release(&f.releases, "0.9.0", false);
+    fs::write(
+        f.releases.join("releases.json"),
+        r#"[{"tag_name":"v0.9.0"},{"tag_name":"v0.8.0"}]"#,
+    )
+    .unwrap();
+
+    assert_eq!(text(&f.run(&["alias"], None).stdout), "No aliases set.");
+
+    // Create alias and read it back
+    let set_prod = f.run(&["alias", "prod", "v0.8.0"], None);
+    assert!(
+        set_prod.status.success(),
+        "stderr: {}",
+        text(&set_prod.stderr)
+    );
+    assert_eq!(
+        text(&f.run(&["alias", "prod"], None).stdout),
+        "prod -> 0.8.0"
+    );
+    assert_eq!(text(&f.run(&["alias"], None).stdout), "prod -> 0.8.0");
+
+    // Install via alias
+    let inst = f.run(&["install", "prod"], None);
+    assert!(inst.status.success(), "stderr: {}", text(&inst.stderr));
+    assert_eq!(text(&f.run(&["list"], None).stdout), "v0.8.0 (prod)");
+
+    // Unify default with alias mechanism
+    let set_def = f.run(&["alias", "default", "prod"], None);
+    assert!(
+        set_def.status.success(),
+        "stderr: {}",
+        text(&set_def.stderr)
+    );
+    assert_eq!(
+        text(&f.run(&["list"], None).stdout),
+        "v0.8.0 (default, prod)"
+    );
+
+    // Current shows resolved version and alias
+    let cur = f.run(&["current"], None);
+    assert!(cur.status.success(), "stderr: {}", text(&cur.stderr));
+    let cur_text = text(&cur.stdout);
+    assert!(
+        cur_text.contains("v0.8.0") && cur_text.contains("alias: prod"),
+        "unexpected current output: {cur_text}"
+    );
+
+    // Update alias to 0.9.0 -> use auto-installs 0.9.0 and list updates labels
+    assert!(f.run(&["alias", "prod", "0.9.0"], None).status.success());
+    assert_eq!(
+        text(&f.run(&["alias", "prod"], None).stdout),
+        "prod -> 0.9.0"
+    );
+    let use_prod = f.run(&["use", "prod"], None);
+    assert!(
+        use_prod.status.success(),
+        "stderr: {}",
+        text(&use_prod.stderr)
+    );
+    assert!(text(&use_prod.stdout).contains("Using nsh v0.9.0"));
+    assert_eq!(
+        text(&f.run(&["list"], None).stdout),
+        "v0.8.0\nv0.9.0 (default, prod)"
+    );
+
+    // .nsh_version with alias name
+    fs::write(f.tmp.path().join("work/.nsh_version"), "prod\n").unwrap();
+    let cur_file = f.run(&["current"], None);
+    assert!(cur_file.status.success());
+    let cur_file_text = text(&cur_file.stdout);
+    assert!(
+        cur_file_text.contains("v0.9.0") && cur_file_text.contains("alias: prod"),
+        "unexpected current output: {cur_file_text}"
+    );
+
+    // Cycle and invalid alias checks
+    assert!(f.run(&["alias", "a", "0.8.0"], None).status.success());
+    assert!(f.run(&["alias", "b", "a"], None).status.success());
+    let cyc = f.run(&["alias", "a", "b"], None);
+    assert!(!cyc.status.success());
+    assert!(text(&cyc.stderr).contains("cyclic"));
+    assert!(!f.run(&["alias", "latest", "0.8.0"], None).status.success());
+    assert!(!f.run(&["alias", "lts", "0.8.0"], None).status.success());
+    assert!(!f.run(&["alias", "v0.9", "0.8.0"], None).status.success());
+    assert!(!f
+        .run(&["alias", "bad", "nonexistent"], None)
+        .status
+        .success());
+
+    // Delete aliases
+    assert!(f.run(&["unalias", "prod"], None).status.success());
+    assert!(!f.run(&["alias", "prod"], None).status.success());
+    assert!(f.run(&["unalias", "default"], None).status.success());
+    assert!(!f.run(&["default"], None).status.success());
+}
+
+#[test]
+fn lts_latest_and_semver_ranges_in_cli_and_nsh_version() {
+    let f = Fixture::new();
+    for v in ["0.8.0", "0.8.1", "0.8.2", "0.9.0", "0.9.2"] {
+        write_fake_release(&f.releases, v, false);
+    }
+    fs::write(
+        f.releases.join("releases.json"),
+        r#"[
+            {"tag_name":"v1.0.0-rc.1","prerelease":true},
+            {"tag_name":"v0.9.2"},
+            {"tag_name":"v0.9.0"},
+            {"tag_name":"v0.8.2","lts":true},
+            {"tag_name":"v0.8.1"},
+            {"tag_name":"v0.8.0"}
+        ]"#,
+    )
+    .unwrap();
+
+    // install lts resolves explicit LTS release (0.8.2)
+    let inst_lts = f.run(&["install", "lts"], None);
+    assert!(
+        inst_lts.status.success(),
+        "stderr: {}",
+        text(&inst_lts.stderr)
+    );
+    assert!(text(&inst_lts.stdout).contains("v0.8.2"));
+
+    // install latest resolves highest stable release (0.9.2)
+    let inst_latest = f.run(&["install", "latest"], None);
+    assert!(
+        inst_latest.status.success(),
+        "stderr: {}",
+        text(&inst_latest.stderr)
+    );
+    assert!(text(&inst_latest.stdout).contains("v0.9.2"));
+
+    // default accepts semver range and resolves to local highest matching (0.8.2)
+    let def = f.run(&["default", "^0.8"], None);
+    assert!(def.status.success(), "stderr: {}", text(&def.stderr));
+    assert_eq!(text(&f.run(&["default"], None).stdout), "v0.8.2");
+
+    // .nsh_version with ^0.8, ~0.8.0, 0.8, 0.9, lts, latest
+    let vf = f.tmp.path().join("work/.nsh_version");
+    for (spec, expected) in [
+        ("^0.8", "v0.8.2"),
+        ("~0.8.0", "v0.8.2"),
+        ("0.8", "v0.8.2"),
+        ("0.9", "v0.9.2"),
+        ("lts", "v0.8.2"),
+        ("latest", "v0.9.2"),
+    ] {
+        fs::write(&vf, format!("{spec}\n")).unwrap();
+        let cur = f.run(&["current"], None);
+        assert!(
+            cur.status.success(),
+            "spec={spec}, stderr={}",
+            text(&cur.stderr)
+        );
+        assert!(
+            text(&cur.stdout).contains(expected),
+            "spec={spec}, got={}",
+            text(&cur.stdout)
+        );
+        let u = f.run(&["use"], None);
+        assert!(
+            u.status.success(),
+            "spec={spec}, stderr={}",
+            text(&u.stderr)
+        );
+        assert!(
+            text(&u.stdout).contains(&format!("Using nsh {expected}")),
+            "spec={spec}, got={}",
+            text(&u.stdout)
+        );
+    }
+
+    // Space-separated semver range not satisfied locally -> resolves remote 0.8.1 and auto-installs
+    fs::write(&vf, ">=0.8.0 <0.8.2\n").unwrap();
+    let cur_missing = f.run(&["current"], None);
+    assert!(cur_missing.status.success());
+    assert!(
+        text(&cur_missing.stdout).contains("v0.8.1")
+            && text(&cur_missing.stdout).contains("not installed"),
+        "got: {}",
+        text(&cur_missing.stdout)
+    );
+    let use_range = f.run(&["use"], None);
+    assert!(
+        use_range.status.success(),
+        "stderr: {}",
+        text(&use_range.stderr)
+    );
+    assert!(text(&use_range.stdout).contains("Installed nsh v0.8.1"));
+    assert!(text(&use_range.stdout).contains("Using nsh v0.8.1"));
+
+    // LTS via release name ("(LTS)") and fallback when no LTS marker exists
+    let f2 = Fixture::new();
+    write_fake_release(&f2.releases, "0.9.0", false);
+    write_fake_release(&f2.releases, "0.8.5", false);
+    fs::write(
+        f2.releases.join("releases.json"),
+        r#"[
+            {"tag_name":"v0.9.0","name":"v0.9.0"},
+            {"tag_name":"v0.8.5","name":"v0.8.5 (LTS)"}
+        ]"#,
+    )
+    .unwrap();
+    let inst_named_lts = f2.run(&["install", "lts"], None);
+    assert!(inst_named_lts.status.success());
+    assert!(text(&inst_named_lts.stdout).contains("v0.8.5"));
+
+    let f3 = Fixture::new();
+    write_fake_release(&f3.releases, "0.9.0", false);
+    fs::write(
+        f3.releases.join("releases.json"),
+        r#"[
+            {"tag_name":"v1.0.0-beta.1","prerelease":true},
+            {"tag_name":"v0.9.0"},
+            {"tag_name":"v0.8.0"}
+        ]"#,
+    )
+    .unwrap();
+    let inst_fallback_lts = f3.run(&["install", "lts"], None);
+    assert!(inst_fallback_lts.status.success());
+    assert!(text(&inst_fallback_lts.stdout).contains("v0.9.0"));
+}
+
+#[test]
+fn use_auto_installs_with_sha256_and_reports_clear_errors() {
+    let f = Fixture::new();
+    write_fake_release(&f.releases, "0.8.0", false);
+    write_fake_release(&f.releases, "0.8.2", false);
+    write_fake_release(&f.releases, "0.9.0", false);
+    write_fake_release(&f.releases, "0.9.1", true); // bad SHA-256
+    fs::write(
+        f.releases.join("releases.json"),
+        r#"[
+            {"tag_name":"v0.9.0"},
+            {"tag_name":"v0.8.2"},
+            {"tag_name":"v0.8.0"}
+        ]"#,
+    )
+    .unwrap();
+
+    // Exact version not installed locally -> auto-install and switch
+    let u_exact = f.run(&["use", "0.9.0"], None);
+    assert!(
+        u_exact.status.success(),
+        "stderr: {}",
+        text(&u_exact.stderr)
+    );
+    let out = text(&u_exact.stdout);
+    assert!(out.contains("Installed nsh v0.9.0"));
+    assert!(out.contains("Using nsh v0.9.0"));
+    assert!(out.contains(&f.data.join("versions/0.9.0").display().to_string()));
+    assert!(f.data.join("versions/0.9.0").is_dir());
+
+    // Range not installed locally -> resolves highest remote (0.8.2), auto-installs and switches
+    let u_range = f.run(&["use", "^0.8"], None);
+    assert!(
+        u_range.status.success(),
+        "stderr: {}",
+        text(&u_range.stderr)
+    );
+    assert!(text(&u_range.stdout).contains("Installed nsh v0.8.2"));
+    assert!(text(&u_range.stdout).contains("Using nsh v0.8.2"));
+
+    // Auto-install enforces SHA-256 verification
+    let u_bad_sha = f.run(&["use", "0.9.1"], None);
+    assert!(!u_bad_sha.status.success());
+    assert!(text(&u_bad_sha.stderr).contains("sha256 mismatch"));
+    assert!(!f.data.join("versions/0.9.1").exists());
+
+    // Nonexistent remote exact version -> clear error
+    let u_missing = f.run(&["use", "0.7.0"], None);
+    assert!(!u_missing.status.success());
+    let err_missing = text(&u_missing.stderr);
+    assert!(
+        err_missing.contains("0.7.0") && err_missing.contains("v0.8.2"),
+        "unexpected error: {err_missing}"
+    );
+    assert!(!f.data.join("versions/0.7.0").exists());
+
+    // Nonexistent remote range -> clear error
+    let u_no_match = f.run(&["use", "^2.0"], None);
+    assert!(!u_no_match.status.success());
+    assert!(text(&u_no_match.stderr).contains("^2.0"));
+
+    // Local-first works completely offline (remove releases.json), while missing range errors clearly
+    fs::remove_file(f.releases.join("releases.json")).unwrap();
+    let u_offline_ok = f.run(&["use", "^0.8"], None);
+    assert!(
+        u_offline_ok.status.success(),
+        "stderr: {}",
+        text(&u_offline_ok.stderr)
+    );
+    assert!(text(&u_offline_ok.stdout).contains("Using nsh v0.8.2"));
+
+    let u_offline_err = f.run(&["use", "^3.0"], None);
+    assert!(!u_offline_err.status.success());
+    assert!(text(&u_offline_err.stderr).contains("^3.0"));
 }

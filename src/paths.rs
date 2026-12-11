@@ -71,6 +71,14 @@ impl Paths {
         Ok(dir.join(format!("{pid}_{nanos}_{seq}")))
     }
 
+    pub fn aliases_dir(&self) -> PathBuf {
+        self.config_dir.join("aliases")
+    }
+
+    pub fn alias_file(&self, name: &str) -> PathBuf {
+        self.aliases_dir().join(name)
+    }
+
     pub fn bin_name() -> &'static str {
         if cfg!(windows) {
             "nsh.exe"
