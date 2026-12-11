@@ -7,7 +7,6 @@
 [![Release](https://img.shields.io/github/v/release/AkaraChen/nshvm?style=flat-square&logo=github)](https://github.com/AkaraChen/nshvm/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/AkaraChen/nshvm/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI)](https://github.com/AkaraChen/nshvm/actions)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/github/license/AkaraChen/nshvm?style=flat-square)](https://github.com/AkaraChen/nshvm)
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -34,7 +33,7 @@ Inspired by [`fnm`](https://github.com/Schniz/fnm) — a single cross-platform s
 
 ## 🚀 Quick Install
 
-Supports **macOS**, **Linux**, and **Windows** (`x86_64` and `arm64` / `aarch64`).
+Supports **macOS**, **Linux**, and **Windows** (`x86_64` and `arm64` / `aarch64`). Both installer scripts automatically detect your OS/architecture, download the matching GitHub Release archive, and verify its `.sha256` checksum before installing.
 
 ### macOS / Linux
 
@@ -42,9 +41,48 @@ Supports **macOS**, **Linux**, and **Windows** (`x86_64` and `arm64` / `aarch64`
 curl -fsSL https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.sh | sh
 ```
 
+Installs to `~/.local/bin/nshvm` by default. If `~/.local/bin` is not yet in your `PATH`, add it to your shell profile (e.g. `~/.bashrc` or `~/.zshrc`):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
 ### Windows (PowerShell)
 
 ```powershell
+irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\nshvm\bin\nshvm.exe` by default. If that directory is not yet in your `PATH`, add it to your User `Path` and current session:
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$env:LOCALAPPDATA\nshvm\bin", 'User')
+$env:Path = "$env:LOCALAPPDATA\nshvm\bin;$env:Path"
+```
+
+### Installer Environment Variables
+
+Both `install.sh` and `install.ps1` support the following environment variables for custom installations:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NSHVM_VERSION` | Latest GitHub Release | Pin a specific `nshvm` release version (e.g. `0.1.0` or `v0.1.0`) |
+| `NSHVM_INSTALL_DIR` | macOS/Linux: `~/.local/bin`<br>Windows: `%LOCALAPPDATA%\nshvm\bin` | Custom installation directory for the `nshvm` binary |
+| `NSHVM_RELEASE_BASE` | `AkaraChen/nshvm` GitHub Releases | Custom release mirror base URL or local directory path |
+| `GITHUB_TOKEN` / `GH_TOKEN` | — | Optional GitHub token used when querying `releases/latest` to avoid API rate limits |
+
+Examples:
+
+```sh
+# macOS / Linux: install a specific version into a custom directory
+curl -fsSL https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.sh \
+  | NSHVM_VERSION=0.1.0 NSHVM_INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+```powershell
+# Windows (PowerShell): install a specific version into a custom directory
+$env:NSHVM_VERSION = '0.1.0'
+$env:NSHVM_INSTALL_DIR = "$env:LOCALAPPDATA\nshvm\bin"
 irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
 ```
 
@@ -54,10 +92,11 @@ irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
 cargo install --git https://github.com/AkaraChen/nshvm
 ```
 
-Verify the installation:
+### Verify the Installation
 
 ```sh
 nshvm --version
+nshvm self-update --check
 ```
 
 ---
@@ -78,10 +117,13 @@ nshvm init --use-on-cd
 Common flags (`nshvm setup` is an alias for `nshvm init`):
 
 ```sh
-nshvm init --use-on-cd --dry-run          # Preview changes without modifying files
-nshvm init --shell zsh --use-on-cd        # Explicitly target a specific shell
-nshvm init --uninstall                    # Cleanly remove the nshvm init block
+nshvm init --use-on-cd --dry-run                # Preview changes without modifying files
+nshvm init --shell zsh --use-on-cd              # Explicitly target a specific shell
+nshvm init --shell powershell --use-on-cd       # Explicitly target PowerShell
+nshvm init --uninstall                          # Cleanly remove the nshvm init block
 ```
+
+Restart your terminal or reload your shell profile (e.g. `source ~/.bashrc`, `source ~/.zshrc`, or `. $PROFILE`) for the changes to take effect.
 
 ### Option 2: Manual Setup
 
@@ -261,7 +303,7 @@ proxy = "http://127.0.0.1:7890"
 | Variable | Default | Description |
 | --- | --- | --- |
 | `NSH_VERSION` | — | Overrides the resolved `nsh` version spec with highest priority |
-| `NSHVM_DATA_DIR` | macOS/Linux: `~/.local/share/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | Data directory storing installed versions, multishell symlinks, and `current` |
+| `NSHVM_DATA_DIR` | Linux: `~/.local/share/nshvm`<br>macOS: `~/Library/Application Support/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | Data directory storing installed versions, multishell symlinks, and `current` |
 | `NSHVM_CONFIG_DIR` | macOS/Linux: `~/.config/nshvm`<br>Windows: `%USERPROFILE%\.config\nshvm` | Config directory storing `config.toml`, `default`, and `aliases/` |
 | `NSHVM_MULTISHELL_PATH` | Set automatically by `nshvm env` | Multishell symlink path for the current shell session |
 | `GITHUB_TOKEN` / `GH_TOKEN` | — | Authentication token for GitHub API and asset downloads |
@@ -276,7 +318,7 @@ proxy = "http://127.0.0.1:7890"
 ### Directory Layout
 
 ```text
-~/.local/share/nshvm/          # $NSHVM_DATA_DIR
+~/.local/share/nshvm/          # $NSHVM_DATA_DIR (Linux; macOS: ~/Library/Application Support/nshvm/)
 ├── versions/
 │   ├── 0.8.4/                 # Installed nsh versions
 │   └── 0.9.1/

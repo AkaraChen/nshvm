@@ -2,12 +2,11 @@
 
 # nshvm
 
-**Fast, reliable version manager for [`nsh`](https://github.com/longbridge/nsh), written in Rust.**
+**使用 Rust 编写的轻量、高速 [`nsh`](https://github.com/longbridge/nsh) 版本管理器。**
 
 [![Release](https://img.shields.io/github/v/release/AkaraChen/nshvm?style=flat-square&logo=github)](https://github.com/AkaraChen/nshvm/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/AkaraChen/nshvm/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI)](https://github.com/AkaraChen/nshvm/actions)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/github/license/AkaraChen/nshvm?style=flat-square)](https://github.com/AkaraChen/nshvm)
 
 [English](./README.md) | 简体中文
 
@@ -34,7 +33,7 @@
 
 ## 🚀 快速安装
 
-支持 **macOS**、**Linux**、**Windows**（`x86_64` 与 `arm64` / `aarch64`）。
+支持 **macOS**、**Linux**、**Windows**（`x86_64` 与 `arm64` / `aarch64`）。安装脚本会自动识别操作系统与架构、拉取对应 GitHub Release 归档并在安装前强制校验 `.sha256` 校验和。
 
 ### macOS / Linux
 
@@ -42,9 +41,48 @@
 curl -fsSL https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.sh | sh
 ```
 
+默认安装至 `~/.local/bin/nshvm`。若 `~/.local/bin` 尚未加入 `PATH`，请将其添加到你的 Shell 配置文件（如 `~/.bashrc` 或 `~/.zshrc`）：
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
 ### Windows (PowerShell)
 
 ```powershell
+irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
+```
+
+默认安装至 `%LOCALAPPDATA%\nshvm\bin\nshvm.exe`。若该目录尚未加入 `PATH`，可添加到用户 `Path` 并在当前会话立即生效：
+
+```powershell
+[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$env:LOCALAPPDATA\nshvm\bin", 'User')
+$env:Path = "$env:LOCALAPPDATA\nshvm\bin;$env:Path"
+```
+
+### 安装脚本环境变量
+
+`install.sh` 与 `install.ps1` 均支持通过以下环境变量自定义安装行为：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NSHVM_VERSION` | 最新 GitHub Release | 指定安装的 `nshvm` 版本（如 `0.1.0` 或 `v0.1.0`） |
+| `NSHVM_INSTALL_DIR` | macOS/Linux: `~/.local/bin`<br>Windows: `%LOCALAPPDATA%\nshvm\bin` | 自定义 `nshvm` 可执行文件的安装目录 |
+| `NSHVM_RELEASE_BASE` | `AkaraChen/nshvm` GitHub Releases | 自定义发布源镜像地址或本地目录路径 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | — | 可选 GitHub Token，查询 `releases/latest` 时避免 API 限流 |
+
+示例：
+
+```sh
+# macOS / Linux：安装指定版本到自定义目录
+curl -fsSL https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.sh \
+  | NSHVM_VERSION=0.1.0 NSHVM_INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+```powershell
+# Windows (PowerShell)：安装指定版本到自定义目录
+$env:NSHVM_VERSION = '0.1.0'
+$env:NSHVM_INSTALL_DIR = "$env:LOCALAPPDATA\nshvm\bin"
 irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
 ```
 
@@ -54,10 +92,11 @@ irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
 cargo install --git https://github.com/AkaraChen/nshvm
 ```
 
-验证安装：
+### 验证安装
 
 ```sh
 nshvm --version
+nshvm self-update --check
 ```
 
 ---
@@ -78,10 +117,13 @@ nshvm init --use-on-cd
 常用选项（`nshvm setup` 为 `nshvm init` 的等价别名）：
 
 ```sh
-nshvm init --use-on-cd --dry-run          # 仅预览变更，不修改文件
-nshvm init --shell zsh --use-on-cd        # 手动指定目标 shell
-nshvm init --uninstall                    # 干净移除 nshvm 初始化块
+nshvm init --use-on-cd --dry-run                # 仅预览变更，不修改文件
+nshvm init --shell zsh --use-on-cd              # 手动指定目标 shell
+nshvm init --shell powershell --use-on-cd       # 手动指定 PowerShell
+nshvm init --uninstall                          # 干净移除 nshvm 初始化块
 ```
+
+配置完成后请重启终端或重新加载配置文件（如 `source ~/.bashrc`、`source ~/.zshrc` 或 `. $PROFILE`）以使 Shell 集成生效。
 
 ### 方式二：手动配置
 
@@ -261,7 +303,7 @@ proxy = "http://127.0.0.1:7890"
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `NSH_VERSION` | — | 指定当前解析的 `nsh` 版本规范，优先级最高 |
-| `NSHVM_DATA_DIR` | macOS/Linux: `~/.local/share/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | 数据目录，存放已安装版本、multishell 软链与 `current` |
+| `NSHVM_DATA_DIR` | Linux: `~/.local/share/nshvm`<br>macOS: `~/Library/Application Support/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | 数据目录，存放已安装版本、multishell 软链与 `current` |
 | `NSHVM_CONFIG_DIR` | macOS/Linux: `~/.config/nshvm`<br>Windows: `%USERPROFILE%\.config\nshvm` | 配置目录，存放 `config.toml`、`default` 与 `aliases/` |
 | `NSHVM_MULTISHELL_PATH` | 由 `nshvm env` 自动设置 | 当前 Shell 会话的 multishell 符号链接路径 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | — | GitHub API 与下载鉴权 Token |
@@ -276,7 +318,7 @@ proxy = "http://127.0.0.1:7890"
 ### 目录布局
 
 ```text
-~/.local/share/nshvm/          # $NSHVM_DATA_DIR
+~/.local/share/nshvm/          # $NSHVM_DATA_DIR（Linux；macOS 为 ~/Library/Application Support/nshvm/）
 ├── versions/
 │   ├── 0.8.4/                 # 已安装的各版本 nsh
 │   └── 0.9.1/
