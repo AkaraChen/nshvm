@@ -3,8 +3,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::{bail, Context};
 use clap::ValueEnum;
 
+use crate::paths::env_dir;
 use crate::Result;
 
 pub const BLOCK_START: &str = "# >>> nshvm initialize >>>";
@@ -19,28 +21,78 @@ pub enum Shell {
     PowerShell,
 }
 
+pub struct ShellSpec {
+    pub name: &'static str,
+    pub quote: fn(&str) -> String,
+    pub env_body: fn(&str) -> String,
+    pub cd_hook: &'static str,
+    pub init_cmd: fn(&str) -> String,
+    pub rc_path: fn(&Path, &Path) -> PathBuf,
+}
+
+fn export_posix(q: &str) -> String {
+    format!("export PATH={q}:\"$PATH\"\nexport NSHVM_MULTISHELL_PATH={q}")
+}
+
+const BASH_SPEC: ShellSpec = ShellSpec {
+    name: "bash",
+    quote: quote_posix,
+    env_body: export_posix,
+    cd_hook: "\n__nshvm_use_on_cd() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\ncd() {\n  builtin cd \"$@\" || return $?\n  __nshvm_use_on_cd\n}",
+    init_cmd: |f| format!("eval \"$(nshvm env --shell bash{f})\""),
+    rc_path: |home, _| home.join(".bashrc"),
+};
+
+const ZSH_SPEC: ShellSpec = ShellSpec {
+    name: "zsh",
+    quote: quote_posix,
+    env_body: export_posix,
+    cd_hook: "\n_nshvm_autoload_hook() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\n(( ${chpwd_functions[(I)_nshvm_autoload_hook]} )) || chpwd_functions+=(_nshvm_autoload_hook)",
+    init_cmd: |f| format!("eval \"$(nshvm env --shell zsh{f})\""),
+    rc_path: |home, _| env_dir("ZDOTDIR").unwrap_or_else(|| home.to_path_buf()).join(".zshrc"),
+};
+
+const FISH_SPEC: ShellSpec = ShellSpec {
+    name: "fish",
+    quote: quote_fish,
+    env_body: |q| format!("set -gx PATH {q} $PATH;\nset -gx NSHVM_MULTISHELL_PATH {q};"),
+    cd_hook: "\nfunction _nshvm_autoload_hook --on-variable PWD --description 'Change nsh version on directory change'\n    status --is-command-substitution; and return\n    if test -f .nsh_version\n        nshvm use --silent-if-unchanged\n    end\nend",
+    init_cmd: |f| format!("nshvm env --shell fish{f} | source"),
+    rc_path: |_, cfg| cfg.join("fish/config.fish"),
+};
+
+const POWERSHELL_SPEC: ShellSpec = ShellSpec {
+    name: "powershell",
+    quote: quote_powershell,
+    env_body: |q| format!("$env:PATH = {q} + [System.IO.Path]::PathSeparator + $env:PATH\n$env:NSHVM_MULTISHELL_PATH = {q}"),
+    cd_hook: "\nfunction Set-LocationWithNshvm {\n    param($path)\n    if ($null -eq $path) {\n        Microsoft.PowerShell.Management\\Set-Location\n    } else {\n        Microsoft.PowerShell.Management\\Set-Location $path\n    }\n    if (Test-Path -Path \".nsh_version\" -PathType Leaf) {\n        nshvm use --silent-if-unchanged\n    }\n}\nSet-Alias -Name cd -Value Set-LocationWithNshvm -Option AllScope -Force",
+    init_cmd: |f| format!("nshvm env --shell powershell{f} | Out-String | Invoke-Expression"),
+    rc_path: |home, cfg| {
+        if cfg!(windows) {
+            home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1")
+        } else {
+            cfg.join("powershell/Microsoft.PowerShell_profile.ps1")
+        }
+    },
+};
+
 impl Shell {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn spec(self) -> &'static ShellSpec {
         match self {
-            Self::Bash => "bash",
-            Self::Zsh => "zsh",
-            Self::Fish => "fish",
-            Self::PowerShell => "powershell",
+            Self::Bash => &BASH_SPEC,
+            Self::Zsh => &ZSH_SPEC,
+            Self::Fish => &FISH_SPEC,
+            Self::PowerShell => &POWERSHELL_SPEC,
         }
     }
 
+    pub const fn as_str(self) -> &'static str {
+        self.spec().name
+    }
+
     pub fn parse_name(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let base = trimmed
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase();
-        let name = base.strip_suffix(".exe").unwrap_or(&base);
-        match name {
+        let base = raw.trim().rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        match base.strip_suffix(".exe").unwrap_or(&base) {
             "bash" => Some(Self::Bash),
             "zsh" => Some(Self::Zsh),
             "fish" => Some(Self::Fish),
@@ -50,101 +102,32 @@ impl Shell {
     }
 
     pub fn detect_from_env() -> Result<Self> {
-        if let Ok(shell) = env::var("SHELL") {
-            if let Some(detected) = Self::parse_name(&shell) {
-                return Ok(detected);
-            }
+        if let Some(sh) = env::var("SHELL").ok().and_then(|s| Self::parse_name(&s)) {
+            return Ok(sh);
         }
-        if env::var_os("PSModulePath")
-            .filter(|v| !v.is_empty())
-            .is_some()
-        {
+        if env_dir("PSModulePath").is_some() {
             return Ok(Self::PowerShell);
         }
-        Err("could not detect current shell from environment; pass --shell <bash|zsh|fish|powershell>".to_string())
+        bail!("could not detect current shell from environment; pass --shell <bash|zsh|fish|powershell>")
     }
 
-    pub fn env_script(&self, multishell_path: &Path, use_on_cd: bool) -> String {
-        let path_str = multishell_path.display().to_string();
-        match self {
-            Self::Bash => {
-                let q = quote_posix(&path_str);
-                let mut out =
-                    format!("export PATH={q}:\"$PATH\"\nexport NSHVM_MULTISHELL_PATH={q}");
-                if use_on_cd {
-                    out.push_str(
-                        "\n__nshvm_use_on_cd() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\ncd() {\n  builtin cd \"$@\" || return $?\n  __nshvm_use_on_cd\n}",
-                    );
-                }
-                out
-            }
-            Self::Zsh => {
-                let q = quote_posix(&path_str);
-                let mut out =
-                    format!("export PATH={q}:\"$PATH\"\nexport NSHVM_MULTISHELL_PATH={q}");
-                if use_on_cd {
-                    out.push_str(
-                        "\n_nshvm_autoload_hook() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\n(( ${chpwd_functions[(I)_nshvm_autoload_hook]} )) || chpwd_functions+=(_nshvm_autoload_hook)",
-                    );
-                }
-                out
-            }
-            Self::Fish => {
-                let q = quote_fish(&path_str);
-                let mut out =
-                    format!("set -gx PATH {q} $PATH;\nset -gx NSHVM_MULTISHELL_PATH {q};");
-                if use_on_cd {
-                    out.push_str(
-                        "\nfunction _nshvm_autoload_hook --on-variable PWD --description 'Change nsh version on directory change'\n    status --is-command-substitution; and return\n    if test -f .nsh_version\n        nshvm use --silent-if-unchanged\n    end\nend",
-                    );
-                }
-                out
-            }
-            Self::PowerShell => {
-                let q = quote_powershell(&path_str);
-                let mut out = format!(
-                    "$env:PATH = {q} + [System.IO.Path]::PathSeparator + $env:PATH\n$env:NSHVM_MULTISHELL_PATH = {q}"
-                );
-                if use_on_cd {
-                    out.push_str(
-                        "\nfunction Set-LocationWithNshvm {\n    param($path)\n    if ($null -eq $path) {\n        Microsoft.PowerShell.Management\\Set-Location\n    } else {\n        Microsoft.PowerShell.Management\\Set-Location $path\n    }\n    if (Test-Path -Path \".nsh_version\" -PathType Leaf) {\n        nshvm use --silent-if-unchanged\n    }\n}\nSet-Alias -Name cd -Value Set-LocationWithNshvm -Option AllScope -Force",
-                    );
-                }
-                out
-            }
+    pub fn env_script(self, multishell_path: &Path, use_on_cd: bool) -> String {
+        let spec = self.spec();
+        let mut out = (spec.env_body)(&(spec.quote)(&multishell_path.display().to_string()));
+        if use_on_cd {
+            out.push_str(spec.cd_hook);
         }
+        out
     }
 
-    pub fn init_line(&self, use_on_cd: bool) -> String {
-        let cd_flag = if use_on_cd { " --use-on-cd" } else { "" };
-        match self {
-            Self::Bash => format!("eval \"$(nshvm env --shell bash{cd_flag})\""),
-            Self::Zsh => format!("eval \"$(nshvm env --shell zsh{cd_flag})\""),
-            Self::Fish => format!("nshvm env --shell fish{cd_flag} | source"),
-            Self::PowerShell => {
-                format!("nshvm env --shell powershell{cd_flag} | Out-String | Invoke-Expression")
-            }
-        }
+    pub fn init_line(self, use_on_cd: bool) -> String {
+        (self.spec().init_cmd)(if use_on_cd { " --use-on-cd" } else { "" })
     }
 
-    pub fn rc_path(&self) -> Result<PathBuf> {
-        let home = home_dir()?;
-        let xdg = non_empty_env("XDG_CONFIG_HOME");
-        Ok(match self {
-            Self::Bash => home.join(".bashrc"),
-            Self::Zsh => non_empty_env("ZDOTDIR").unwrap_or(home).join(".zshrc"),
-            Self::Fish => xdg
-                .unwrap_or_else(|| home.join(".config"))
-                .join("fish/config.fish"),
-            Self::PowerShell => {
-                if cfg!(windows) {
-                    home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1")
-                } else {
-                    xdg.unwrap_or_else(|| home.join(".config"))
-                        .join("powershell/Microsoft.PowerShell_profile.ps1")
-                }
-            }
-        })
+    pub fn rc_path(self) -> Result<PathBuf> {
+        let home = dirs::home_dir().context("could not determine home directory")?;
+        let cfg = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+        Ok((self.spec().rc_path)(&home, &cfg))
     }
 }
 
@@ -158,81 +141,54 @@ pub fn render_rc_block(shell: Shell, use_on_cd: bool) -> String {
     format!("{BLOCK_START}\n{}\n{BLOCK_END}", shell.init_line(use_on_cd))
 }
 
+fn find_rc_block(lines: &[&str]) -> Result<Option<(usize, usize)>> {
+    let pos = |m| lines.iter().position(|l| l.trim_end_matches('\r') == m);
+    match (pos(BLOCK_START), pos(BLOCK_END)) {
+        (Some(s), Some(e)) if s < e => Ok(Some((s, e))),
+        (None, None) => Ok(None),
+        _ => bail!("found malformed nshvm block markers ({BLOCK_START} / {BLOCK_END}); please fix the rc file manually"),
+    }
+}
+
 pub fn upsert_rc_block(existing: &str, block: &str) -> Result<String> {
     let lines: Vec<&str> = existing.lines().collect();
-    let start_idx = lines
-        .iter()
-        .position(|l| l.trim_end_matches('\r') == BLOCK_START);
-    let end_idx = lines
-        .iter()
-        .position(|l| l.trim_end_matches('\r') == BLOCK_END);
-
-    match (start_idx, end_idx) {
-        (Some(s), Some(e)) if s < e => {
-            let mut out_lines: Vec<&str> = Vec::with_capacity(lines.len() + 3);
-            out_lines.extend_from_slice(&lines[..s]);
-            out_lines.extend(block.lines());
-            out_lines.extend_from_slice(&lines[e + 1..]);
-            let mut joined = out_lines.join("\n");
-            joined.push('\n');
-            Ok(joined)
-        }
-        (None, None) => {
-            if existing.is_empty() {
-                return Ok(format!("{block}\n"));
-            }
-            let mut out = existing.to_string();
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            out.push_str(block);
-            out.push('\n');
-            Ok(out)
-        }
-        _ => Err(format!(
-            "found malformed nshvm block markers ({BLOCK_START} / {BLOCK_END}); please fix the rc file manually"
-        )),
+    if let Some((s, e)) = find_rc_block(&lines)? {
+        let mut out = lines[..s].to_vec();
+        out.extend(block.lines());
+        out.extend_from_slice(&lines[e + 1..]);
+        return Ok(format!("{}\n", out.join("\n")));
     }
+    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Ok(format!("{existing}{sep}{block}\n"))
 }
 
 pub fn remove_rc_block(existing: &str) -> Result<(String, bool)> {
     let lines: Vec<&str> = existing.lines().collect();
-    let start_idx = lines
-        .iter()
-        .position(|l| l.trim_end_matches('\r') == BLOCK_START);
-    let end_idx = lines
-        .iter()
-        .position(|l| l.trim_end_matches('\r') == BLOCK_END);
-
-    match (start_idx, end_idx) {
-        (Some(s), Some(e)) if s < e => {
-            let mut before = lines[..s].to_vec();
-            let after = &lines[e + 1..];
-
-            // Remove one separator blank line we inserted before the block, if appropriate.
-            if before.last().is_some_and(|l| l.is_empty())
-                && (after.is_empty() || after.first().is_some_and(|l| l.is_empty()))
-            {
-                before.pop();
-            }
-
-            let mut out_lines = before;
-            out_lines.extend_from_slice(after);
-            if out_lines.is_empty() {
-                return Ok((String::new(), true));
-            }
-            let mut joined = out_lines.join("\n");
-            joined.push('\n');
-            Ok((joined, true))
-        }
-        (None, None) => Ok((existing.to_string(), false)),
-        _ => Err(format!(
-            "found malformed nshvm block markers ({BLOCK_START} / {BLOCK_END}); please fix the rc file manually"
-        )),
+    let Some((s, e)) = find_rc_block(&lines)? else {
+        return Ok((existing.to_string(), false));
+    };
+    let mut before = lines[..s].to_vec();
+    let after = &lines[e + 1..];
+    if before.last().is_some_and(|l| l.is_empty())
+        && (after.is_empty() || after.first().is_some_and(|l| l.is_empty()))
+    {
+        before.pop();
     }
+    before.extend_from_slice(after);
+    Ok((
+        if before.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", before.join("\n"))
+        },
+        true,
+    ))
 }
 
 pub fn configure_rc(
@@ -244,84 +200,52 @@ pub fn configure_rc(
 ) -> Result<String> {
     let exists = rc_path.is_file();
     let existing = if exists {
-        fs::read_to_string(rc_path).map_err(|e| format!("read {}: {e}", rc_path.display()))?
+        fs::read_to_string(rc_path).with_context(|| format!("read {}", rc_path.display()))?
     } else {
         String::new()
     };
+    let p = rc_path.display();
+    let tag = if dry_run { "[dry-run] " } else { "" };
 
-    if uninstall {
-        let (updated, removed) = remove_rc_block(&existing)?;
+    let (updated, msg) = if uninstall {
+        let (u, removed) = remove_rc_block(&existing)?;
         if !removed {
-            return Ok(format!(
-                "No nshvm block found in {} (shell: {shell}).",
-                rc_path.display()
-            ));
+            return Ok(format!("No nshvm block found in {p} (shell: {shell})."));
         }
-        if dry_run {
-            return Ok(format!(
-                "[dry-run] Would remove nshvm block from {} (shell: {shell}).",
-                rc_path.display()
-            ));
+        let verb = if dry_run { "Would remove" } else { "Removed" };
+        (
+            u,
+            format!("{tag}{verb} nshvm block from {p} (shell: {shell})."),
+        )
+    } else {
+        let block = render_rc_block(shell, use_on_cd);
+        let u = upsert_rc_block(&existing, &block)?;
+        if exists && u == existing {
+            return Ok(format!("{tag}{p} is already up to date (shell: {shell})."));
         }
-        fs::write(rc_path, updated).map_err(|e| format!("write {}: {e}", rc_path.display()))?;
-        return Ok(format!(
-            "Removed nshvm block from {} (shell: {shell}).",
-            rc_path.display()
-        ));
-    }
+        let msg = if dry_run {
+            format!("[dry-run] Would update {p} (shell: {shell}) with:\n{block}")
+        } else {
+            format!("Configured nshvm for {shell} in {p}.")
+        };
+        (u, msg)
+    };
 
-    let block = render_rc_block(shell, use_on_cd);
-    let updated = upsert_rc_block(&existing, &block)?;
-    let unchanged = exists && updated == existing;
-
-    if dry_run {
-        if unchanged {
-            return Ok(format!(
-                "[dry-run] {} is already up to date (shell: {shell}).",
-                rc_path.display()
-            ));
+    if !dry_run {
+        if let Some(parent) = rc_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        return Ok(format!(
-            "[dry-run] Would update {} (shell: {shell}) with:\n{block}",
-            rc_path.display()
-        ));
+        fs::write(rc_path, updated).with_context(|| format!("write {p}"))?;
     }
-
-    if unchanged {
-        return Ok(format!(
-            "{} is already up to date (shell: {shell}).",
-            rc_path.display()
-        ));
-    }
-
-    if let Some(parent) = rc_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    fs::write(rc_path, updated).map_err(|e| format!("write {}: {e}", rc_path.display()))?;
-    Ok(format!(
-        "Configured nshvm for {shell} in {}.",
-        rc_path.display()
-    ))
-}
-
-fn non_empty_env(k: &str) -> Option<PathBuf> {
-    env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-fn home_dir() -> Result<PathBuf> {
-    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    non_empty_env(key).ok_or_else(|| format!("{key} is not set"))
+    Ok(msg)
 }
 
 fn quote_posix(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
-
 fn quote_fish(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
-    format!("'{escaped}'")
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
-
 fn quote_powershell(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
