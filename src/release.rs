@@ -17,6 +17,7 @@ use crate::Result;
 
 const GH_API: &str = "https://api.github.com/repos/longbridge/nsh";
 const GH_DL: &str = "https://github.com/longbridge/nsh/releases/download";
+const GH_MAX_PAGES: usize = 20;
 const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone)]
@@ -64,22 +65,47 @@ impl ReleaseSource {
     }
 
     pub fn fetch_releases(&self, limit: usize) -> Result<Vec<Version>> {
-        let body = match self {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        match self {
             Self::Http {
                 api, github: true, ..
-            } => http_text(&format!("{api}/releases?per_page={}", limit.clamp(1, 100)))?,
-            Self::Http { api, .. } => http_text(&format!("{api}/releases.json"))?,
-            Self::LocalDir(d) => {
-                fs::read_to_string(d.join("releases.json")).map_err(err("releases.json"))?
+            } => {
+                let per_page = limit.clamp(30, 100);
+                let mut versions = Vec::with_capacity(limit);
+                for page in 1..=GH_MAX_PAGES {
+                    let url = format!("{api}/releases?per_page={per_page}&page={page}");
+                    let body = http_text(&url)?;
+                    let list: Vec<ReleaseEntry> =
+                        serde_json::from_str(&body).map_err(err("releases JSON"))?;
+                    let raw_len = list.len();
+                    for r in list {
+                        if !r.draft && !r.prerelease {
+                            if let Ok(v) = Version::parse(&r.tag_name) {
+                                versions.push(v);
+                                if versions.len() >= limit {
+                                    return Ok(versions);
+                                }
+                            }
+                        }
+                    }
+                    if raw_len < per_page {
+                        break;
+                    }
+                }
+                Ok(versions)
             }
-        };
-        let list: Vec<ReleaseEntry> = serde_json::from_str(&body).map_err(err("releases JSON"))?;
-        Ok(list
-            .into_iter()
-            .filter(|r| !r.draft && !r.prerelease)
-            .filter_map(|r| Version::parse(&r.tag_name).ok())
-            .take(limit)
-            .collect())
+            Self::Http { api, .. } => {
+                let body = http_text(&format!("{api}/releases.json"))?;
+                parse_stable_releases(&body, limit)
+            }
+            Self::LocalDir(d) => {
+                let body =
+                    fs::read_to_string(d.join("releases.json")).map_err(err("releases.json"))?;
+                parse_stable_releases(&body, limit)
+            }
+        }
     }
 
     pub fn fetch_latest(&self) -> Result<Version> {
@@ -196,6 +222,16 @@ pub fn download_and_install(
     };
     ensure_executable(&bin_dir.join(Paths::bin_name()))?;
     Ok(bin_dir)
+}
+
+fn parse_stable_releases(body: &str, limit: usize) -> Result<Vec<Version>> {
+    let list: Vec<ReleaseEntry> = serde_json::from_str(body).map_err(err("releases JSON"))?;
+    Ok(list
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| Version::parse(&r.tag_name).ok())
+        .take(limit)
+        .collect())
 }
 
 fn err<E: Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
