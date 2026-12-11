@@ -1,10 +1,14 @@
+use std::collections::VecDeque;
 use std::env;
 use std::fmt::Display;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use flate2::read::GzDecoder;
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use semver::VersionReq;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -12,12 +16,15 @@ use tar::Archive;
 use tempfile::Builder;
 use zip::ZipArchive;
 
+use crate::config::Config;
+use crate::net::{HttpClient, NetworkConfig};
 use crate::paths::Paths;
 use crate::version::Version;
 use crate::Result;
 
 const GH_MAX_PAGES: usize = 20;
-const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
+const GH_ACCEPT: &str = "application/vnd.github+json";
+const MAX_INSTALL_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum ReleaseSource {
@@ -25,6 +32,7 @@ pub enum ReleaseSource {
         api: String,
         dl: String,
         github: bool,
+        client: Arc<HttpClient>,
     },
     LocalDir(PathBuf),
 }
@@ -49,6 +57,17 @@ impl LtsField {
             Self::Name(s) => !s.trim().is_empty(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed(PathBuf),
+    AlreadyInstalled(PathBuf),
+}
+
+pub(crate) struct AssetStream {
+    pub(crate) reader: Box<dyn Read + Send + Sync>,
+    pub(crate) len: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -80,35 +99,88 @@ impl ReleaseEntry {
 
 impl ReleaseSource {
     pub fn github(owner: &str, repo: &str) -> Self {
+        let net = NetworkConfig::from_env_and_cli(None, None, &Config::default());
+        Self::github_with_client(owner, repo, Arc::new(HttpClient::new(net)))
+    }
+
+    pub fn github_with_client(owner: &str, repo: &str, client: Arc<HttpClient>) -> Self {
         Self::Http {
             api: format!("https://api.github.com/repos/{owner}/{repo}"),
             dl: format!("https://github.com/{owner}/{repo}/releases/download"),
             github: true,
+            client,
+        }
+    }
+
+    pub fn from_env_or_github_with_client(
+        env_key: &str,
+        owner: &str,
+        repo: &str,
+        client: Arc<HttpClient>,
+    ) -> Self {
+        match env::var(env_key) {
+            Ok(b) if !b.trim().is_empty() => Self::parse_with_client(b.trim(), client),
+            _ => Self::github_with_client(owner, repo, client),
         }
     }
 
     pub fn from_env_or_github(env_key: &str, owner: &str, repo: &str) -> Self {
-        match env::var(env_key) {
-            Ok(b) if !b.trim().is_empty() => Self::parse(b.trim()),
-            _ => Self::github(owner, repo),
-        }
+        let net = NetworkConfig::from_env_and_cli(None, None, &Config::default());
+        Self::from_env_or_github_with_client(env_key, owner, repo, Arc::new(HttpClient::new(net)))
     }
 
     pub fn from_env() -> Self {
-        Self::from_env_or_github("NSHVM_RELEASES_BASE", "longbridge", "nsh")
+        let net = NetworkConfig::from_env_and_cli(None, None, &Config::default());
+        Self::from_env_with_network(net)
+    }
+
+    pub fn from_env_with_network(net: NetworkConfig) -> Self {
+        let client = Arc::new(HttpClient::new(net));
+        Self::from_env_or_github_with_client("NSHVM_RELEASES_BASE", "longbridge", "nsh", client)
     }
 
     pub fn self_update_from_env() -> Self {
         Self::from_env_or_github("NSHVM_SELF_UPDATE_BASE", "AkaraChen", "nshvm")
     }
 
+    pub fn self_update_source(&self, paths: &Paths) -> Self {
+        let client = match self {
+            Self::Http { client, .. } => Arc::clone(client),
+            Self::LocalDir(_) => {
+                let config = Config::load(&paths.config_file()).unwrap_or_default();
+                let net = NetworkConfig::from_env_and_cli(None, None, &config);
+                Arc::new(HttpClient::new(net))
+            }
+        };
+        Self::from_env_or_github_with_client("NSHVM_SELF_UPDATE_BASE", "AkaraChen", "nshvm", client)
+    }
+
+    pub fn http(
+        api: impl Into<String>,
+        dl: impl Into<String>,
+        github: bool,
+        client: Arc<HttpClient>,
+    ) -> Self {
+        Self::Http {
+            api: api.into(),
+            dl: dl.into(),
+            github,
+            client,
+        }
+    }
     pub fn parse(base: &str) -> Self {
+        let net = NetworkConfig::from_env_and_cli(None, None, &Config::default());
+        Self::parse_with_client(base, Arc::new(HttpClient::new(net)))
+    }
+
+    pub fn parse_with_client(base: &str, client: Arc<HttpClient>) -> Self {
         if base.starts_with("http://") || base.starts_with("https://") {
             let b = base.trim_end_matches('/');
             Self::Http {
                 api: b.into(),
                 dl: format!("{b}/download"),
                 github: false,
+                client,
             }
         } else {
             Self::LocalDir(PathBuf::from(base.strip_prefix("file://").unwrap_or(base)))
@@ -129,13 +201,16 @@ impl ReleaseSource {
         }
         match self {
             Self::Http {
-                api, github: true, ..
+                api,
+                github: true,
+                client,
+                ..
             } => {
                 let per_page = limit.clamp(30, 100);
                 let mut versions = Vec::new();
                 for page in 1..=GH_MAX_PAGES {
                     let url = format!("{api}/releases?per_page={per_page}&page={page}");
-                    let body = http_text(&url)?;
+                    let body = client.get_text(&url, Some(GH_ACCEPT))?;
                     let list: Vec<ReleaseEntry> =
                         serde_json::from_str(&body).map_err(err("releases JSON"))?;
                     let raw_len = list.len();
@@ -156,8 +231,8 @@ impl ReleaseSource {
                 }
                 Ok(versions)
             }
-            Self::Http { api, .. } => {
-                let body = http_text(&format!("{api}/releases.json"))?;
+            Self::Http { api, client, .. } => {
+                let body = client.get_text(&format!("{api}/releases.json"), Some(GH_ACCEPT))?;
                 parse_stable_releases(&body, limit)
             }
             Self::LocalDir(d) => {
@@ -174,10 +249,13 @@ impl ReleaseSource {
 
     pub fn fetch_latest(&self) -> Result<Version> {
         if let Self::Http {
-            api, github: true, ..
+            api,
+            github: true,
+            client,
+            ..
         } = self
         {
-            let body = http_text(&format!("{api}/releases/latest"))?;
+            let body = client.get_text(&format!("{api}/releases/latest"), Some(GH_ACCEPT))?;
             let e: ReleaseEntry = serde_json::from_str(&body).map_err(err("latest JSON"))?;
             return Version::parse(&e.tag_name);
         }
@@ -209,18 +287,23 @@ impl ReleaseSource {
             .max())
     }
 
-    pub(crate) fn open_asset(
-        &self,
-        v: &Version,
-        file: &str,
-    ) -> Result<Box<dyn Read + Send + Sync>> {
+    pub(crate) fn open_asset(&self, v: &Version, file: &str) -> Result<AssetStream> {
         match self {
-            Self::Http { dl, .. } => http_reader(&format!("{dl}/v{v}/{file}")),
+            Self::Http { dl, client, .. } => {
+                let body = client.get_reader(&format!("{dl}/v{v}/{file}"))?;
+                Ok(AssetStream {
+                    reader: body.reader,
+                    len: body.content_length,
+                })
+            }
             Self::LocalDir(d) => {
                 let p = d.join("download").join(format!("v{v}")).join(file);
-                File::open(&p)
-                    .map(|f| Box::new(f) as _)
-                    .map_err(err(&p.display().to_string()))
+                let file = File::open(&p).map_err(err(&p.display().to_string()))?;
+                let len = file.metadata().ok().map(|m| m.len());
+                Ok(AssetStream {
+                    reader: Box::new(file),
+                    len,
+                })
             }
         }
     }
@@ -271,23 +354,42 @@ pub fn download_and_install(
     os: &str,
     arch: &str,
 ) -> Result<PathBuf> {
+    download_and_install_with_progress(source, version, paths, os, arch, None)
+}
+
+pub fn download_and_install_with_progress(
+    source: &ReleaseSource,
+    version: &Version,
+    paths: &Paths,
+    os: &str,
+    arch: &str,
+    multi: Option<&MultiProgress>,
+) -> Result<PathBuf> {
     let asset = asset_name_for(os, arch)?;
-    let sha = io::read_to_string(source.open_asset(version, &format!("{asset}.sha256"))?)
-        .map_err(err("read sha256"))?;
+    let sha_stream = source.open_asset(version, &format!("{asset}.sha256"))?;
+    let sha = io::read_to_string(sha_stream.reader).map_err(err("read sha256"))?;
     let expected = parse_sha256(&sha)?;
 
     let vdir = paths.versions_dir();
     fs::create_dir_all(&vdir).map_err(err("versions dir"))?;
     let tmp = Builder::new()
-        .prefix(".tmp-")
+        .prefix(&format!(".tmp-{version}-"))
         .tempdir_in(&vdir)
         .map_err(err("tempdir"))?;
     let archive = tmp.path().join(&asset);
 
-    let mut out = File::create(&archive).map_err(err("create archive"))?;
-    io::copy(&mut source.open_asset(version, &asset)?, &mut out).map_err(err("download"))?;
-    out.flush().map_err(err("flush"))?;
-    drop(out);
+    let asset_stream = source.open_asset(version, &asset)?;
+    let pb = create_progress_bar(version, asset_stream.len, multi);
+
+    let download_res = (|| -> Result<()> {
+        let mut out = File::create(&archive).map_err(err("create archive"))?;
+        let mut wrapped = pb.wrap_read(asset_stream.reader);
+        io::copy(&mut wrapped, &mut out).map_err(err("download"))?;
+        out.flush().map_err(err("flush"))?;
+        Ok(())
+    })();
+    pb.finish_and_clear();
+    download_res?;
 
     let actual = sha256_file(&archive)?;
     if actual != expected {
@@ -318,6 +420,122 @@ pub fn download_and_install(
     Ok(bin_dir)
 }
 
+pub fn install_versions(
+    source: &ReleaseSource,
+    versions: &[Version],
+    paths: &Paths,
+    os: &str,
+    arch: &str,
+) -> Vec<(Version, Result<InstallOutcome>)> {
+    if versions.is_empty() {
+        return Vec::new();
+    }
+    if versions.len() == 1 {
+        let v = versions[0];
+        let res = install_one(source, &v, paths, os, arch, None);
+        return vec![(v, res)];
+    }
+
+    if let Err(e) = fs::create_dir_all(paths.versions_dir()) {
+        let msg = format!("versions dir: {e}");
+        return versions.iter().map(|&v| (v, Err(msg.clone()))).collect();
+    }
+
+    let multi = MultiProgress::with_draw_target(progress_draw_target());
+    let queue: Mutex<VecDeque<(usize, Version)>> =
+        Mutex::new(versions.iter().copied().enumerate().collect());
+    let results: Mutex<Vec<Option<Result<InstallOutcome>>>> =
+        Mutex::new((0..versions.len()).map(|_| None).collect());
+
+    let workers = versions.len().min(MAX_INSTALL_CONCURRENCY);
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = {
+                    let mut guard = queue.lock().unwrap();
+                    guard.pop_front()
+                };
+                let Some((idx, v)) = next else {
+                    break;
+                };
+                let outcome = install_one(source, &v, paths, os, arch, Some(&multi));
+                results.lock().unwrap()[idx] = Some(outcome);
+            });
+        }
+    });
+
+    let collected = results.into_inner().unwrap();
+    versions
+        .iter()
+        .copied()
+        .zip(collected)
+        .map(|(v, r)| {
+            (
+                v,
+                r.unwrap_or_else(|| Err("install task did not run".into())),
+            )
+        })
+        .collect()
+}
+
+fn install_one(
+    source: &ReleaseSource,
+    version: &Version,
+    paths: &Paths,
+    os: &str,
+    arch: &str,
+    multi: Option<&MultiProgress>,
+) -> Result<InstallOutcome> {
+    if let Some(dir) = paths.installed_bin_dir(version) {
+        return Ok(InstallOutcome::AlreadyInstalled(dir));
+    }
+    let dir = download_and_install_with_progress(source, version, paths, os, arch, multi)?;
+    Ok(InstallOutcome::Installed(dir))
+}
+
+fn progress_draw_target() -> ProgressDrawTarget {
+    if io::stderr().is_terminal() {
+        ProgressDrawTarget::stderr_with_hz(15)
+    } else {
+        ProgressDrawTarget::hidden()
+    }
+}
+
+fn create_progress_bar(
+    version: &Version,
+    total: Option<u64>,
+    multi: Option<&MultiProgress>,
+) -> ProgressBar {
+    let pb = match total {
+        Some(len) => {
+            let pb = match multi {
+                Some(mp) => mp.add(ProgressBar::new(len)),
+                None => ProgressBar::with_draw_target(Some(len), progress_draw_target()),
+            };
+            let style = ProgressStyle::with_template(
+                "{prefix:<10} [{bar:30.cyan/blue}] {percent:>3}% {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("=>-");
+            pb.set_style(style);
+            pb
+        }
+        None => {
+            let pb = match multi {
+                Some(mp) => mp.add(ProgressBar::new_spinner()),
+                None => ProgressBar::with_draw_target(None, progress_draw_target()),
+            };
+            let style =
+                ProgressStyle::with_template("{prefix:<10} {spinner} {bytes} ({bytes_per_sec})")
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner());
+            pb.set_style(style);
+            pb
+        }
+    };
+    pb.set_prefix(format!("v{version}"));
+    pb
+}
+
 fn parse_stable_releases(body: &str, limit: usize) -> Result<Vec<ReleaseInfo>> {
     let list: Vec<ReleaseEntry> = serde_json::from_str(body).map_err(err("releases JSON"))?;
     Ok(list
@@ -335,24 +553,6 @@ fn parse_stable_releases(body: &str, limit: usize) -> Result<Vec<ReleaseInfo>> {
 
 fn err<E: Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{ctx}: {e}")
-}
-
-fn http_text(url: &str) -> Result<String> {
-    ureq::get(url)
-        .set("User-Agent", UA)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(err(url))?
-        .into_string()
-        .map_err(err(url))
-}
-
-fn http_reader(url: &str) -> Result<Box<dyn Read + Send + Sync>> {
-    Ok(ureq::get(url)
-        .set("User-Agent", UA)
-        .call()
-        .map_err(err(url))?
-        .into_reader())
 }
 
 pub(crate) fn unpack(archive: &Path, dest: &Path, asset: &str) -> Result<()> {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -9,7 +9,7 @@ use crate::alias::{
     get_alias, list_aliases, remove_alias, resolve_alias_chain, set_alias, DEFAULT_ALIAS,
 };
 use crate::paths::{update_symlink, Paths};
-use crate::release::{download_and_install, ReleaseSource};
+use crate::release::{download_and_install, install_versions, InstallOutcome, ReleaseSource};
 use crate::self_update;
 use crate::shell::{configure_rc, Shell};
 use crate::version::{highest_matching, resolve_version_spec, Version, VersionSpec};
@@ -18,16 +18,26 @@ use crate::Result;
 #[derive(Debug, Parser)]
 #[command(name = "nshvm", version, about = "Version manager for nsh")]
 pub struct Cli {
+    /// GitHub personal access token for API and download requests
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+    /// Proxy URL for HTTP/HTTPS requests (e.g. http://127.0.0.1:7890)
+    #[arg(long, global = true)]
+    pub proxy: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Install a specific nsh version, semver range, alias, lts, or latest release
+    /// Install one or more nsh versions, semver ranges, aliases, lts, or the latest release
     Install {
-        #[arg(conflicts_with = "latest", required_unless_present = "latest")]
-        version: Option<String>,
+        #[arg(
+            conflicts_with = "latest",
+            required_unless_present = "latest",
+            num_args = 1..
+        )]
+        versions: Vec<String>,
         #[arg(long)]
         latest: bool,
     },
@@ -112,19 +122,61 @@ pub fn execute(
     env_version: Option<&str>,
 ) -> Result<String> {
     match command {
-        Command::Install { version, latest } => {
-            let spec = if latest {
-                VersionSpec::Latest
+        Command::Install { versions, latest } => {
+            let targets = if latest {
+                vec![resolve_spec(VersionSpec::Latest, paths, source, true)?.version]
             } else {
-                VersionSpec::parse(version.as_deref().unwrap_or(""))?
+                let mut seen = HashSet::new();
+                let mut parsed = Vec::with_capacity(versions.len());
+                for raw in versions {
+                    let spec = VersionSpec::parse(&raw)?;
+                    let v = resolve_spec(spec, paths, source, true)?.version;
+                    if seen.insert(v) {
+                        parsed.push(v);
+                    }
+                }
+                parsed
             };
-            let resolved = resolve_spec(spec, paths, source, true)?;
-            let v = resolved.version;
-            if let Some(dir) = paths.installed_bin_dir(&v) {
-                return Ok(format!("nsh v{v} is already installed ({})", dir.display()));
+
+            let outcomes =
+                install_versions(source, &targets, paths, env::consts::OS, env::consts::ARCH);
+            if outcomes.len() == 1 {
+                let (v, res) = outcomes.into_iter().next().unwrap();
+                return match res? {
+                    InstallOutcome::Installed(dir) => {
+                        Ok(format!("Installed nsh v{v} to {}", dir.display()))
+                    }
+                    InstallOutcome::AlreadyInstalled(dir) => {
+                        Ok(format!("nsh v{v} is already installed ({})", dir.display()))
+                    }
+                };
             }
-            let dir = download_and_install(source, &v, paths, env::consts::OS, env::consts::ARCH)?;
-            Ok(format!("Installed nsh v{v} to {}", dir.display()))
+
+            let mut lines = Vec::with_capacity(outcomes.len());
+            let mut failed = 0usize;
+            for (v, res) in outcomes {
+                match res {
+                    Ok(InstallOutcome::Installed(dir)) => {
+                        lines.push(format!("Installed nsh v{v} to {}", dir.display()));
+                    }
+                    Ok(InstallOutcome::AlreadyInstalled(dir)) => {
+                        lines.push(format!("nsh v{v} is already installed ({})", dir.display()));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        lines.push(format!("Failed to install nsh v{v}: {e}"));
+                    }
+                }
+            }
+            if failed > 0 {
+                Err(format!(
+                    "{failed} of {} version(s) failed to install:\n{}",
+                    targets.len(),
+                    lines.join("\n")
+                ))
+            } else {
+                Ok(lines.join("\n"))
+            }
         }
         Command::Use {
             version,
@@ -328,7 +380,8 @@ pub fn execute(
             Ok(format!("Uninstalled nsh v{v}"))
         }
         Command::SelfUpdate { check, version } => {
-            self_update::run_from_env(check, version.as_deref())
+            let update_source = source.self_update_source(paths);
+            self_update::run_with_source(&update_source, check, version.as_deref())
         }
     }
 }

@@ -38,10 +38,18 @@ pub fn resolve_target_exe() -> Result<PathBuf> {
 
 pub fn run_from_env(check_only: bool, requested_version: Option<&str>) -> Result<String> {
     let source = ReleaseSource::self_update_from_env();
+    run_with_source(&source, check_only, requested_version)
+}
+
+pub fn run_with_source(
+    source: &ReleaseSource,
+    check_only: bool,
+    requested_version: Option<&str>,
+) -> Result<String> {
     let current = current_version()?;
     let target_exe = resolve_target_exe()?;
     run(
-        &source,
+        source,
         current,
         &target_exe,
         env::consts::OS,
@@ -91,8 +99,12 @@ pub fn run(
     }
 
     let asset = asset_name_for(os, arch)?;
-    let sha_text = io::read_to_string(source.open_asset(&target, &format!("{asset}.sha256"))?)
-        .map_err(err("read sha256"))?;
+    let sha_text = io::read_to_string(
+        source
+            .open_asset(&target, &format!("{asset}.sha256"))?
+            .reader,
+    )
+    .map_err(err("read sha256"))?;
     let expected = parse_sha256(&sha_text)?;
 
     let parent = target_exe
@@ -113,7 +125,8 @@ pub fn run(
     let archive = tmp.path().join(&asset);
 
     let mut out = File::create(&archive).map_err(err("create archive"))?;
-    io::copy(&mut source.open_asset(&target, &asset)?, &mut out).map_err(err("download"))?;
+    let mut asset_stream = source.open_asset(&target, &asset)?;
+    io::copy(&mut asset_stream.reader, &mut out).map_err(err("download"))?;
     out.flush().map_err(err("flush"))?;
     drop(out);
 

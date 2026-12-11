@@ -79,6 +79,10 @@ impl Paths {
         self.aliases_dir().join(name)
     }
 
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
     pub fn bin_name() -> &'static str {
         if cfg!(windows) {
             "nsh.exe"
