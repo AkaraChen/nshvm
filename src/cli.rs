@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 
 use clap::{Parser, Subcommand};
 
+use crate::alias::{
+    get_alias, list_aliases, remove_alias, resolve_alias_chain, set_alias, DEFAULT_ALIAS,
+};
 use crate::paths::{update_symlink, Paths};
 use crate::release::{download_and_install, ReleaseSource};
 use crate::self_update;
 use crate::shell::{configure_rc, Shell};
-use crate::version::{read_version_file, resolve_version, Version};
+use crate::version::{highest_matching, resolve_version_spec, Version, VersionSpec};
 use crate::Result;
 
 #[derive(Debug, Parser)]
@@ -20,14 +24,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Install a specific nsh version or the latest release
+    /// Install a specific nsh version, semver range, alias, lts, or latest release
     Install {
         #[arg(conflicts_with = "latest", required_unless_present = "latest")]
         version: Option<String>,
         #[arg(long)]
         latest: bool,
     },
-    /// Activate an installed nsh version for the current shell
+    /// Activate an nsh version for the current shell (auto-installs if missing)
     Use {
         version: Option<String>,
         /// Suppress output if the active version is already unchanged
@@ -70,6 +74,18 @@ pub enum Command {
     Current,
     /// Show or set the default nsh version
     Default { version: Option<String> },
+    /// Manage version aliases (list, show, or set)
+    Alias {
+        /// Alias name (omit to list all aliases)
+        name: Option<String>,
+        /// Target version, semver range, latest, lts, or another alias
+        version: Option<String>,
+    },
+    /// Remove a version alias
+    Unalias {
+        /// Alias name to remove
+        name: String,
+    },
     /// Uninstall an installed nsh version
     Uninstall { version: String },
     /// Check for or install updates to nshvm itself
@@ -83,6 +99,11 @@ pub enum Command {
     },
 }
 
+struct ResolvedSpec {
+    version: Version,
+    aliases: Vec<String>,
+}
+
 pub fn execute(
     command: Command,
     paths: &Paths,
@@ -92,11 +113,13 @@ pub fn execute(
 ) -> Result<String> {
     match command {
         Command::Install { version, latest } => {
-            let v = if latest {
-                source.fetch_latest()?
+            let spec = if latest {
+                VersionSpec::Latest
             } else {
-                Version::parse(version.as_deref().unwrap_or(""))?
+                VersionSpec::parse(version.as_deref().unwrap_or(""))?
             };
+            let resolved = resolve_spec(spec, paths, source, true)?;
+            let v = resolved.version;
             if let Some(dir) = paths.installed_bin_dir(&v) {
                 return Ok(format!("nsh v{v} is already installed ({})", dir.display()));
             }
@@ -107,24 +130,52 @@ pub fn execute(
             version,
             silent_if_unchanged,
         } => {
-            let v = match version {
-                Some(raw) => Version::parse(&raw)?,
-                None => resolve_version(env_version, cwd, &paths.default_file())?.0,
+            let spec = match version {
+                Some(raw) => VersionSpec::parse(&raw)?,
+                None => resolve_version_spec(env_version, cwd, &paths.default_file())?.0,
             };
-            let dir = paths
-                .installed_bin_dir(&v)
-                .ok_or_else(|| not_installed(&v, paths))?;
+            let resolved = resolve_spec(spec, paths, source, false)?;
+            let v = resolved.version;
+            let (dir, auto_installed) = match paths.installed_bin_dir(&v) {
+                Some(dir) => (dir, false),
+                None => {
+                    let dir =
+                        download_and_install(source, &v, paths, env::consts::OS, env::consts::ARCH)
+                            .map_err(|e| {
+                                let installed = paths.list_installed().unwrap_or_default();
+                                format!(
+                                    "failed to auto-install nsh v{v}: {e}. Installed versions: {}",
+                                    format_installed(&installed)
+                                )
+                            })?;
+                    (dir, true)
+                }
+            };
             if let Some(multishell_path) = Paths::multishell_path_from_env() {
                 let unchanged =
                     fs::read_link(&multishell_path).ok().as_deref() == Some(dir.as_path());
-                if unchanged && silent_if_unchanged {
+                if !auto_installed && unchanged && silent_if_unchanged {
                     return Ok(String::new());
                 }
                 update_symlink(&multishell_path, &dir)?;
+                if auto_installed {
+                    return Ok(format!(
+                        "Installed nsh v{v} to {}\nUsing nsh v{v}",
+                        dir.display()
+                    ));
+                }
                 return Ok(format!("Using nsh v{v}"));
             }
             update_symlink(&paths.current_link(), &dir)?;
-            Ok(format!("Using nsh v{v}\nAdd to PATH: {}", dir.display()))
+            if auto_installed {
+                Ok(format!(
+                    "Installed nsh v{v} to {}\nUsing nsh v{v}\nAdd to PATH: {}",
+                    dir.display(),
+                    dir.display()
+                ))
+            } else {
+                Ok(format!("Using nsh v{v}\nAdd to PATH: {}", dir.display()))
+            }
         }
         Command::Env { shell, use_on_cd } => {
             let shell = match shell {
@@ -132,9 +183,11 @@ pub fn execute(
                 None => Shell::detect_from_env()?,
             };
             let multishell_path = paths.next_multishell_path()?;
-            if let Ok((v, _)) = resolve_version(env_version, cwd, &paths.default_file()) {
-                if let Some(bin_dir) = paths.installed_bin_dir(&v) {
-                    update_symlink(&multishell_path, &bin_dir)?;
+            if let Ok((spec, _)) = resolve_version_spec(env_version, cwd, &paths.default_file()) {
+                if let Ok(resolved) = resolve_spec(spec, paths, source, false) {
+                    if let Some(bin_dir) = paths.installed_bin_dir(&resolved.version) {
+                        update_symlink(&multishell_path, &bin_dir)?;
+                    }
                 }
             }
             Ok(shell.env_script(&multishell_path, use_on_cd))
@@ -157,15 +210,14 @@ pub fn execute(
             if installed.is_empty() {
                 return Ok("No versions installed.".to_string());
             }
-            let def = read_version_file(&paths.default_file()).ok();
+            let labels_by_ver = collect_installed_alias_labels(paths, &installed);
             let lines: Vec<String> = installed
                 .into_iter()
-                .map(|v| {
-                    if def == Some(v) {
-                        format!("v{v} (default)")
-                    } else {
-                        format!("v{v}")
+                .map(|v| match labels_by_ver.get(&v) {
+                    Some(labels) if !labels.is_empty() => {
+                        format!("v{v} ({})", labels.join(", "))
                     }
+                    _ => format!("v{v}"),
                 })
                 .collect();
             Ok(lines.join("\n"))
@@ -179,34 +231,95 @@ pub fn execute(
             Ok(lines.join("\n"))
         }
         Command::Current => {
-            let (v, from) = resolve_version(env_version, cwd, &paths.default_file())?;
-            let note = if paths.installed_bin_dir(&v).is_some() {
-                ""
-            } else {
-                ", not installed"
-            };
-            Ok(format!("v{v} ({from}{note})"))
+            let (spec, from) = resolve_version_spec(env_version, cwd, &paths.default_file())?;
+            let resolved = resolve_spec(spec, paths, source, false)?;
+            let v = resolved.version;
+            let mut notes = vec![from.to_string()];
+            if !resolved.aliases.is_empty() {
+                notes.push(format!("alias: {}", resolved.aliases.join(" -> ")));
+            }
+            if paths.installed_bin_dir(&v).is_none() {
+                notes.push("not installed".to_string());
+            }
+            Ok(format!("v{v} ({})", notes.join(", ")))
         }
         Command::Default { version: None } => {
-            let path = paths.default_file();
-            if !path.is_file() {
+            let Some(raw) = get_alias(paths, DEFAULT_ALIAS)? else {
                 return Err("no default version set; run `nshvm default <version>`".to_string());
+            };
+            let spec = VersionSpec::parse(&raw)?;
+            match spec {
+                VersionSpec::Exact(v) => Ok(format!("v{v}")),
+                other => match resolve_spec(other, paths, source, false) {
+                    Ok(r) => Ok(format!("v{} ({raw})", r.version)),
+                    Err(_) => Ok(raw),
+                },
             }
-            Ok(format!("v{}", read_version_file(&path)?))
         }
         Command::Default { version: Some(raw) } => {
-            let v = Version::parse(&raw)?;
+            let spec = VersionSpec::parse(&raw)?;
+            let resolved = resolve_spec(spec, paths, source, false)?;
+            let v = resolved.version;
             let dir = paths
                 .installed_bin_dir(&v)
                 .ok_or_else(|| not_installed(&v, paths))?;
-            fs::create_dir_all(&paths.config_dir).map_err(|e| format!("create config dir: {e}"))?;
-            fs::write(paths.default_file(), format!("{v}\n"))
-                .map_err(|e| format!("write default: {e}"))?;
+            set_alias(paths, DEFAULT_ALIAS, &v.to_string())?;
             update_symlink(&paths.current_link(), &dir)?;
             Ok(format!("Default version set to v{v}"))
         }
+        Command::Alias {
+            name: None,
+            version: _,
+        } => {
+            let aliases = list_aliases(paths)?;
+            if aliases.is_empty() {
+                return Ok("No aliases set.".to_string());
+            }
+            let lines: Vec<String> = aliases
+                .into_iter()
+                .map(|(k, v)| format!("{k} -> {v}"))
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        Command::Alias {
+            name: Some(name),
+            version: None,
+        } => {
+            let target =
+                get_alias(paths, &name)?.ok_or_else(|| format!("alias '{name}' is not set"))?;
+            Ok(format!("{name} -> {target}"))
+        }
+        Command::Alias {
+            name: Some(name),
+            version: Some(version),
+        } => {
+            let saved = set_alias(paths, &name, &version)?;
+            Ok(format!("Alias '{name}' set to {saved}"))
+        }
+        Command::Unalias { name } => {
+            remove_alias(paths, &name)?;
+            Ok(format!("Removed alias '{name}'"))
+        }
         Command::Uninstall { version } => {
-            let v = Version::parse(&version)?;
+            let spec = VersionSpec::parse(&version)?;
+            let (resolved_spec, _) = resolve_alias_chain(paths, spec)?;
+            let installed = paths.list_installed()?;
+            let v = match resolved_spec {
+                VersionSpec::Exact(v) => v,
+                VersionSpec::Range { raw, req } => {
+                    highest_matching(&installed, &req).ok_or_else(|| {
+                        format!(
+                            "no installed nsh version matches '{raw}'. Installed versions: {}",
+                            format_installed(&installed)
+                        )
+                    })?
+                }
+                other => {
+                    return Err(format!(
+                        "cannot uninstall '{other}': specify an exact version, semver range, or alias"
+                    ));
+                }
+            };
             if paths.installed_bin_dir(&v).is_none() {
                 return Err(not_installed(&v, paths));
             }
@@ -220,16 +333,112 @@ pub fn execute(
     }
 }
 
-fn not_installed(target: &Version, paths: &Paths) -> String {
-    let installed = paths.list_installed().unwrap_or_default();
-    let list = if installed.is_empty() {
+fn resolve_spec(
+    spec: VersionSpec,
+    paths: &Paths,
+    source: &ReleaseSource,
+    prefer_remote_keywords: bool,
+) -> Result<ResolvedSpec> {
+    let (spec, aliases) = resolve_alias_chain(paths, spec)?;
+    let installed = paths.list_installed()?;
+
+    let version = match spec {
+        VersionSpec::Exact(v) => v,
+        VersionSpec::Range { raw, req } => {
+            if let Some(v) = highest_matching(&installed, &req) {
+                v
+            } else {
+                match source.fetch_matching(&req) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        return Err(format!(
+                            "no nsh version matching '{raw}' found locally or in remote releases. Installed versions: {}",
+                            format_installed(&installed)
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "no locally installed nsh version matches '{raw}', and failed to query remote releases: {e}. Installed versions: {}",
+                            format_installed(&installed)
+                        ));
+                    }
+                }
+            }
+        }
+        VersionSpec::Latest => match source.fetch_latest() {
+            Ok(v) => v,
+            Err(e) if !prefer_remote_keywords => installed.iter().copied().max().ok_or_else(|| {
+                format!(
+                    "failed to resolve 'latest' from remote releases: {e}. No versions installed locally."
+                )
+            })?,
+            Err(e) => return Err(format!("failed to resolve 'latest': {e}")),
+        },
+        VersionSpec::Lts => match source.fetch_lts() {
+            Ok(v) => v,
+            Err(e) if !prefer_remote_keywords => installed.iter().copied().max().ok_or_else(|| {
+                format!(
+                    "failed to resolve 'lts' from remote releases: {e}. No versions installed locally."
+                )
+            })?,
+            Err(e) => return Err(format!("failed to resolve 'lts': {e}")),
+        },
+        VersionSpec::Alias(_) => unreachable!("alias chain already resolved"),
+    };
+
+    Ok(ResolvedSpec { version, aliases })
+}
+
+fn collect_installed_alias_labels(
+    paths: &Paths,
+    installed: &[Version],
+) -> BTreeMap<Version, Vec<String>> {
+    let mut map: BTreeMap<Version, Vec<String>> = BTreeMap::new();
+    let Ok(aliases) = list_aliases(paths) else {
+        return map;
+    };
+    for (name, target) in aliases {
+        let Ok(spec) = VersionSpec::parse(&target) else {
+            continue;
+        };
+        let Ok((resolved, _)) = resolve_alias_chain(paths, spec) else {
+            continue;
+        };
+        let matched = match resolved {
+            VersionSpec::Exact(v) if installed.contains(&v) => Some(v),
+            VersionSpec::Range { req, .. } => highest_matching(installed, &req),
+            _ => None,
+        };
+        if let Some(v) = matched {
+            map.entry(v).or_default().push(name);
+        }
+    }
+    for labels in map.values_mut() {
+        labels.sort_by(|a, b| match (a == DEFAULT_ALIAS, b == DEFAULT_ALIAS) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.cmp(b),
+        });
+    }
+    map
+}
+
+fn format_installed(installed: &[Version]) -> String {
+    if installed.is_empty() {
         "(none)".to_string()
     } else {
         installed
-            .into_iter()
+            .iter()
             .map(|v| format!("v{v}"))
             .collect::<Vec<_>>()
             .join(", ")
-    };
-    format!("nsh v{target} is not installed. Installed versions: {list}. Run `nshvm install {target}` first.")
+    }
+}
+
+fn not_installed(target: &Version, paths: &Paths) -> String {
+    let installed = paths.list_installed().unwrap_or_default();
+    format!(
+        "nsh v{target} is not installed. Installed versions: {}. Run `nshvm install {target}` first.",
+        format_installed(&installed)
+    )
 }
