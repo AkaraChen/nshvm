@@ -1,8 +1,11 @@
 use std::env::consts::{ARCH, OS};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use flate2::{write::GzEncoder, Compression};
 use nshvm::paths::Paths;
@@ -230,4 +233,226 @@ fn offline_e2e_install_list_use_current_default_uninstall() {
 
     assert!(f.run(&["uninstall", "0.8.0"], None).status.success());
     assert_eq!(text(&f.run(&["list"], None).stdout), "v0.9.0");
+}
+
+fn write_nested_release(base: &Path, ver: &str) {
+    let dl = base.join("download").join(format!("v{ver}"));
+    fs::create_dir_all(&dl).unwrap();
+    let asset = asset_name_for(OS, ARCH).unwrap();
+    let archive = dl.join(&asset);
+    if asset.ends_with(".tar.gz") {
+        let gz = GzEncoder::new(File::create(&archive).unwrap(), Compression::default());
+        let mut tar = tar::Builder::new(gz);
+
+        let readme = b"nsh release\n";
+        let mut rhdr = tar::Header::new_gnu();
+        rhdr.set_size(readme.len() as u64);
+        rhdr.set_mode(0o644);
+        rhdr.set_cksum();
+        tar.append_data(&mut rhdr, "nsh/README.md", &readme[..])
+            .unwrap();
+
+        let body = format!("#!/bin/sh\necho nsh {ver}\n");
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(body.len() as u64);
+        // Non-executable mode verifies install applies chmod +x.
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar.append_data(&mut hdr, "nsh/bin/nsh", body.as_bytes())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    } else {
+        let mut z = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("nsh/README.md", opts).unwrap();
+        z.write_all(b"nsh release\n").unwrap();
+        z.start_file("nsh/bin/nsh.exe", opts).unwrap();
+        z.write_all(format!("fake {ver}").as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+    let sha = sha256_file(&archive).unwrap();
+    fs::write(
+        dl.join(format!("{asset}.sha256")),
+        format!("{sha}  {asset}\n"),
+    )
+    .unwrap();
+}
+
+fn spawn_mock_github_releases(
+    items: Vec<String>,
+) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::clone(&recorded);
+
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            {
+                let mut reader = BufReader::new(&stream);
+                let _ = reader.read_line(&mut line);
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            if path == "/__shutdown" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            rec.lock().unwrap().push(path.clone());
+
+            let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut per_page = 30usize;
+            let mut page = 1usize;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "per_page" {
+                        per_page = v.parse().unwrap_or(per_page);
+                    } else if k == "page" {
+                        page = v.parse().unwrap_or(page);
+                    }
+                }
+            }
+            let start = page.saturating_sub(1).saturating_mul(per_page);
+            let slice = if start >= items.len() {
+                &[][..]
+            } else {
+                &items[start..(start + per_page).min(items.len())]
+            };
+            let body = format!("[{}]", slice.join(","));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    (addr.to_string(), recorded, handle)
+}
+
+fn shutdown_mock(addr: &str, handle: thread::JoinHandle<()>) {
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        let _ = s.write_all(b"GET /__shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn list_remote_filters_leading_prerelease_and_draft_across_pages() {
+    // 30 leading prerelease/draft entries fill page 1 completely, forcing cross-page pagination.
+    let mut items: Vec<String> = (0..25)
+        .map(|i| format!(r#"{{"tag_name":"nightly-{i}","prerelease":true}}"#))
+        .collect();
+    for i in 0..5 {
+        items.push(format!(r#"{{"tag_name":"v0.9.{i}","draft":true}}"#));
+    }
+    items.push(r#"{"tag_name":"v0.9.0"}"#.into());
+    items.push(r#"{"tag_name":"nightly","prerelease":true}"#.into());
+    items.push(r#"{"tag_name":"v0.8.1"}"#.into());
+    items.push(r#"{"tag_name":"v0.8.0"}"#.into());
+    items.push(r#"{"tag_name":"v0.7.0"}"#.into());
+
+    let (addr, recorded, handle) = spawn_mock_github_releases(items);
+    let src = ReleaseSource::Http {
+        api: format!("http://{addr}"),
+        dl: format!("http://{addr}/download"),
+        github: true,
+    };
+
+    assert_eq!(src.fetch_releases(0).unwrap(), vec![]);
+    assert!(recorded.lock().unwrap().is_empty());
+
+    let one = src.fetch_releases(1).unwrap();
+    assert_eq!(one, vec![Version::parse("0.9.0").unwrap()]);
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "expected 2 paginated requests, got {reqs:?}");
+        assert!(reqs[0].contains("per_page=30") && reqs[0].contains("page=1"));
+        assert!(reqs[1].contains("per_page=30") && reqs[1].contains("page=2"));
+    }
+
+    let three = src.fetch_releases(3).unwrap();
+    assert_eq!(
+        three,
+        vec![
+            Version::parse("0.9.0").unwrap(),
+            Version::parse("0.8.1").unwrap(),
+            Version::parse("0.8.0").unwrap(),
+        ]
+    );
+    shutdown_mock(&addr, handle);
+
+    // Single-page over-fetch: leading nightly prerelease + draft before stable releases.
+    let single_page_items = vec![
+        r#"{"tag_name":"nightly","prerelease":true}"#.into(),
+        r#"{"tag_name":"v0.9.1","draft":true}"#.into(),
+        r#"{"tag_name":"v0.9.0"}"#.into(),
+        r#"{"tag_name":"v0.8.1"}"#.into(),
+        r#"{"tag_name":"v0.8.0"}"#.into(),
+    ];
+    let (addr2, recorded2, handle2) = spawn_mock_github_releases(single_page_items);
+    let src2 = ReleaseSource::Http {
+        api: format!("http://{addr2}"),
+        dl: format!("http://{addr2}/download"),
+        github: true,
+    };
+    assert_eq!(
+        src2.fetch_releases(1).unwrap(),
+        vec![Version::parse("0.9.0").unwrap()]
+    );
+    assert_eq!(recorded2.lock().unwrap().len(), 1);
+    shutdown_mock(&addr2, handle2);
+
+    // CLI offline LocalDir test with leading prerelease/draft entries.
+    let f = Fixture::new();
+    fs::create_dir_all(&f.releases).unwrap();
+    fs::write(
+        f.releases.join("releases.json"),
+        r#"[
+            {"tag_name":"nightly","prerelease":true},
+            {"tag_name":"v0.9.1","draft":true},
+            {"tag_name":"v0.9.0"},
+            {"tag_name":"v0.8.1"},
+            {"tag_name":"v0.8.0"},
+            {"tag_name":"v0.7.0"}
+        ]"#,
+    )
+    .unwrap();
+    let out1 = f.run(&["list-remote", "--limit", "1"], None);
+    assert!(out1.status.success());
+    assert_eq!(text(&out1.stdout), "v0.9.0");
+    let out3 = f.run(&["list-remote", "--limit", "3"], None);
+    assert!(out3.status.success());
+    assert_eq!(text(&out3.stdout), "v0.9.0\nv0.8.1\nv0.8.0");
+}
+
+#[test]
+fn nested_archive_nsh_bin_nsh_installs_and_runs() {
+    let f = Fixture::new();
+    write_nested_release(&f.releases, "0.9.0");
+
+    let inst = f.run(&["install", "0.9.0"], None);
+    assert!(inst.status.success(), "stderr: {}", text(&inst.stderr));
+
+    let expected_bin_dir = f.data.join("versions/0.9.0/bin");
+    assert!(expected_bin_dir.join(Paths::bin_name()).is_file());
+    assert!(text(&inst.stdout).contains(&expected_bin_dir.display().to_string()));
+
+    let use_out = f.run(&["use", "0.9.0"], None);
+    assert!(use_out.status.success());
+    assert!(text(&use_out.stdout).contains(&expected_bin_dir.display().to_string()));
+    assert_eq!(text(&f.run(&["list"], None).stdout), "v0.9.0");
+
+    #[cfg(unix)]
+    {
+        let run_out = Command::new(expected_bin_dir.join(Paths::bin_name()))
+            .output()
+            .unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(text(&run_out.stdout), "nsh 0.9.0");
+    }
 }
