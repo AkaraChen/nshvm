@@ -10,6 +10,7 @@ use std::thread;
 use flate2::{write::GzEncoder, Compression};
 use nshvm::paths::Paths;
 use nshvm::release::{asset_name_for, download_and_install, sha256_file, ReleaseSource};
+use nshvm::self_update;
 use nshvm::version::{find_version_file, resolve_version, Version, VersionSource};
 use tempfile::TempDir;
 
@@ -455,4 +456,235 @@ fn nested_archive_nsh_bin_nsh_installs_and_runs() {
         assert!(run_out.status.success());
         assert_eq!(text(&run_out.stdout), "nsh 0.9.0");
     }
+}
+
+fn write_fake_self_update_release(
+    base: &Path,
+    ver: &str,
+    bad_sha: bool,
+    nested: bool,
+) -> (String, String) {
+    let dl = base.join("download").join(format!("v{ver}"));
+    fs::create_dir_all(&dl).unwrap();
+    let asset = self_update::asset_name_for(OS, ARCH).unwrap();
+    let archive = dl.join(&asset);
+    let bin_name = self_update::bin_name_for(OS);
+    let archive_path = if nested {
+        format!("nshvm-{ver}/bin/{bin_name}")
+    } else {
+        bin_name.to_string()
+    };
+
+    if asset.ends_with(".tar.gz") {
+        let gz = GzEncoder::new(File::create(&archive).unwrap(), Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let body = format!("#!/bin/sh\necho nshvm {ver}\n");
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(body.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar.append_data(&mut hdr, &archive_path, body.as_bytes())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    } else {
+        let mut z = zip::ZipWriter::new(File::create(&archive).unwrap());
+        z.start_file(&archive_path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(format!("fake nshvm {ver}").as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+
+    let actual = sha256_file(&archive).unwrap();
+    let expected = if bad_sha {
+        "0".repeat(64)
+    } else {
+        actual.clone()
+    };
+    fs::write(
+        dl.join(format!("{asset}.sha256")),
+        format!("{expected}  {asset}\n"),
+    )
+    .unwrap();
+    (expected, actual)
+}
+
+fn run_self_update(f: &Fixture, self_releases: &Path, target_exe: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nshvm"));
+    cmd.arg("self-update")
+        .args(args)
+        .current_dir(&f.work)
+        .env("NSHVM_DATA_DIR", &f.data)
+        .env("NSHVM_CONFIG_DIR", &f.config)
+        .env("NSHVM_SELF_UPDATE_BASE", self_releases)
+        .env("NSHVM_SELF_UPDATE_TARGET", target_exe)
+        .env_remove("NSH_VERSION");
+    cmd.output().unwrap()
+}
+
+#[test]
+fn self_update_asset_name_mapping_all_platforms() {
+    for (os, arch, want) in [
+        ("macos", "x86_64", "nshvm-macos-x86_64.tar.gz"),
+        ("macos", "aarch64", "nshvm-macos-arm64.tar.gz"),
+        ("linux", "x86_64", "nshvm-linux-x86_64.tar.gz"),
+        ("linux", "aarch64", "nshvm-linux-arm64.tar.gz"),
+        ("windows", "x86_64", "nshvm-windows-x86_64.zip"),
+        ("windows", "aarch64", "nshvm-windows-arm64.zip"),
+    ] {
+        assert_eq!(self_update::asset_name_for(os, arch).unwrap(), want);
+    }
+    assert!(self_update::asset_name_for("freebsd", "x86_64").is_err());
+    assert!(self_update::asset_name_for("linux", "riscv64").is_err());
+}
+
+#[test]
+fn self_update_already_up_to_date_does_not_modify_binary() {
+    let f = Fixture::new();
+    let self_releases = f.tmp.path().join("self-releases");
+    fs::create_dir_all(&self_releases).unwrap();
+    let current = env!("CARGO_PKG_VERSION");
+    fs::write(
+        self_releases.join("releases.json"),
+        format!(r#"[{{"tag_name":"v{current}"}}]"#),
+    )
+    .unwrap();
+
+    let bin_dir = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target_exe = bin_dir.join(self_update::bin_name_for(OS));
+    let original = b"#!/bin/sh\necho original nshvm\n";
+    fs::write(&target_exe, original).unwrap();
+
+    let check_out = run_self_update(&f, &self_releases, &target_exe, &["--check"]);
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        text(&check_out.stderr)
+    );
+    assert!(text(&check_out.stdout).contains("already up to date"));
+    assert_eq!(fs::read(&target_exe).unwrap(), original);
+
+    let update_out = run_self_update(&f, &self_releases, &target_exe, &[]);
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        text(&update_out.stderr)
+    );
+    assert!(text(&update_out.stdout).contains("already up to date"));
+    assert_eq!(fs::read(&target_exe).unwrap(), original);
+}
+
+#[test]
+fn self_update_check_and_replace_target_binary_e2e() {
+    let f = Fixture::new();
+    let self_releases = f.tmp.path().join("self-releases");
+    fs::create_dir_all(&self_releases).unwrap();
+    write_fake_self_update_release(&self_releases, "9.0.0", false, false);
+    write_fake_self_update_release(&self_releases, "9.1.0", false, true);
+    fs::write(
+        self_releases.join("releases.json"),
+        r#"[{"tag_name":"v9.0.0"},{"tag_name":"v0.1.0"}]"#,
+    )
+    .unwrap();
+
+    let bin_dir = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target_exe = bin_dir.join(self_update::bin_name_for(OS));
+    let original = b"#!/bin/sh\necho old nshvm\n";
+    fs::write(&target_exe, original).unwrap();
+
+    // --check reports update available without touching target binary.
+    let check_out = run_self_update(&f, &self_releases, &target_exe, &["--check"]);
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        text(&check_out.stderr)
+    );
+    let check_msg = text(&check_out.stdout);
+    assert!(
+        check_msg.contains("v9.0.0") && check_msg.contains("Update available"),
+        "stdout: {check_msg}"
+    );
+    assert_eq!(fs::read(&target_exe).unwrap(), original);
+
+    // Perform update to latest (v9.0.0).
+    let update_out = run_self_update(&f, &self_releases, &target_exe, &[]);
+    assert!(
+        update_out.status.success(),
+        "stderr: {}",
+        text(&update_out.stderr)
+    );
+    assert!(text(&update_out.stdout).contains("v9.0.0"));
+
+    let updated = fs::read_to_string(&target_exe).unwrap();
+    assert!(updated.contains("nshvm 9.0.0"), "content: {updated}");
+
+    #[cfg(unix)]
+    {
+        let run_out = Command::new(&target_exe).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(text(&run_out.stdout), "nshvm 9.0.0");
+    }
+
+    // Perform update to an explicit version (--version 9.1.0) packaged in nested bin/.
+    let explicit_out = run_self_update(&f, &self_releases, &target_exe, &["--version", "9.1.0"]);
+    assert!(
+        explicit_out.status.success(),
+        "stderr: {}",
+        text(&explicit_out.stderr)
+    );
+    assert!(text(&explicit_out.stdout).contains("v9.1.0"));
+    assert!(fs::read_to_string(&target_exe)
+        .unwrap()
+        .contains("nshvm 9.1.0"));
+
+    // Temp staging directories are cleaned up, leaving only the target binary.
+    let remaining: Vec<_> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "unexpected files in bin_dir: {remaining:?}"
+    );
+}
+
+#[test]
+fn self_update_sha256_mismatch_rejects_and_preserves_original_binary() {
+    let f = Fixture::new();
+    let self_releases = f.tmp.path().join("self-releases");
+    fs::create_dir_all(&self_releases).unwrap();
+    let (expected, actual) = write_fake_self_update_release(&self_releases, "9.0.0", true, false);
+    fs::write(
+        self_releases.join("releases.json"),
+        r#"[{"tag_name":"v9.0.0"}]"#,
+    )
+    .unwrap();
+
+    let bin_dir = f.tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target_exe = bin_dir.join(self_update::bin_name_for(OS));
+    let original = b"#!/bin/sh\necho intact original nshvm\n";
+    fs::write(&target_exe, original).unwrap();
+
+    let out = run_self_update(&f, &self_releases, &target_exe, &[]);
+    assert!(!out.status.success(), "expected failure on sha256 mismatch");
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("sha256 mismatch") && err.contains(&expected) && err.contains(&actual),
+        "stderr: {err}"
+    );
+
+    // Original binary is completely untouched and temp dir is cleaned up.
+    assert_eq!(fs::read(&target_exe).unwrap(), original);
+    let remaining: Vec<_> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "unexpected files in bin_dir: {remaining:?}"
+    );
 }
