@@ -9,30 +9,32 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/github/license/AkaraChen/nshvm?style=flat-square)](https://github.com/AkaraChen/nshvm)
 
-设计灵感来自 [`fnm`](https://github.com/Schniz/fnm) —— 单个静态二进制、跨平台、支持每个 Shell 会话独立隔离版本与进入目录自动切换。
+English | [简体中文](./README.zh-CN.md)
 
-[快速安装](#-快速安装) · [Shell 集成](#-shell-集成) · [命令参考](#-命令参考) · [版本解析](#-版本解析与别名) · [配置与环境变量](#️-配置与环境变量)
+Inspired by [`fnm`](https://github.com/Schniz/fnm) — a single cross-platform static binary with per-shell session isolation and automatic version switching on directory change.
+
+[Quick Install](#-quick-install) · [Shell Integration](#-shell-integration) · [Command Reference](#-command-reference) · [Version Resolution](#-version-resolution--aliases) · [Configuration & Env Vars](#️-configuration--environment-variables)
 
 </div>
 
 ---
 
-## ✨ 核心特性
+## ✨ Features
 
-- **多版本并发管理** — 轻松安装、切换、卸载多个 `nsh` 版本；单条命令支持同时安装多个版本（最高 4 路并发），TTY 终端下自动展示实时下载进度条。
-- **灵活的版本规范** — 全面支持精确版本号（可带 `v` 前缀）、semver range（`^0.9`、`~0.8.0`、`0.9`、`>=0.8.0 <0.9.0`）、`latest`、`lts`、自定义持久化别名及 `.nsh_version` 文件。
-- **`use` 自动安装** — 运行 `nshvm use` 时若目标版本尚未安装，自动拉取远端发布包、完成校验并直接激活。
-- **全主流 Shell 与 `cd` 自动切换** — 原生支持 **Bash**、**Zsh**、**Fish**、**PowerShell**，通过 per-shell `multishell` 符号链接实现会话隔离；一行 `nshvm init --use-on-cd` 即可启用进入目录自动切换版本。
-- **强制 SHA-256 校验** — 安装 `nsh` 与 `nshvm self-update` 均强制比对发布包对应的 `.sha256` 校验和，不匹配立即中止并清理临时文件。
-- **智能 GitHub Token 与 Rate Limit 回退** — 支持 `--token`、`GITHUB_TOKEN` / `GH_TOKEN` 与 `config.toml`；匿名请求触发 GitHub API 限流（HTTP 403/429）时，自动调用 `gh auth token` 获取凭据并无感重试。
-- **完整代理支持** — 支持 `--proxy`、`config.toml` 以及标准 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量。
-- **内置自更新** — 通过 `nshvm self-update` 检查更新或一键切换至指定版本的 `nshvm`，支持原子替换。
+- **Multi-Version & Concurrent Management** — Easily install, switch, and uninstall multiple `nsh` versions; install multiple versions in a single command (up to 4 concurrent downloads) with live progress bars in TTY terminals.
+- **Flexible Version Specs** — Full support for exact versions (with optional `v` prefix), semver ranges (`^0.9`, `~0.8.0`, `0.9`, `>=0.8.0 <0.9.0`), `latest`, `lts`, custom persistent aliases, and `.nsh_version` files.
+- **Auto-Install on `use`** — Running `nshvm use` automatically downloads, verifies, and activates the target version if it is not installed locally.
+- **Major Shells & Auto-Switch on `cd`** — Native support for **Bash**, **Zsh**, **Fish**, and **PowerShell** with per-shell `multishell` symlinks for session isolation; enable automatic version switching on directory change with one command (`nshvm init --use-on-cd`).
+- **Strict SHA-256 Verification** — Both `nsh` installations and `nshvm self-update` verify the release `.sha256` checksum and abort immediately while cleaning up temporary files on any mismatch.
+- **Smart GitHub Token & Rate-Limit Fallback** — Supports `--token`, `GITHUB_TOKEN` / `GH_TOKEN`, and `config.toml`; when an anonymous request hits GitHub API rate limits (HTTP 403/429), `nshvm` automatically fetches a token via `gh auth token` and retries seamlessly.
+- **Full Proxy Support** — Supports `--proxy`, `config.toml`, and standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables.
+- **Built-In Self-Update** — Check for updates or switch `nshvm` itself to a specific version via `nshvm self-update` with atomic binary replacement.
 
 ---
 
-## 🚀 快速安装
+## 🚀 Quick Install
 
-支持 **macOS**、**Linux**、**Windows**（`x86_64` 与 `arm64` / `aarch64`）。
+Supports **macOS**, **Linux**, and **Windows** (`x86_64` and `arm64` / `aarch64`).
 
 ### macOS / Linux
 
@@ -46,13 +48,13 @@ curl -fsSL https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.sh | s
 irm https://raw.githubusercontent.com/AkaraChen/nshvm/main/install.ps1 | iex
 ```
 
-### 从源码安装 (Cargo)
+### From Source (Cargo)
 
 ```sh
 cargo install --git https://github.com/AkaraChen/nshvm
 ```
 
-验证安装：
+Verify the installation:
 
 ```sh
 nshvm --version
@@ -60,30 +62,30 @@ nshvm --version
 
 ---
 
-## 🐚 Shell 集成
+## 🐚 Shell Integration
 
-`nshvm` 通过为每个 Shell 会话创建独立的 `multishell` 符号链接并注入 `PATH` 来切换 `nsh` 版本，不同终端窗口互不干扰。
+`nshvm` switches `nsh` versions by creating an isolated `multishell` symlink per shell session and prepending it to `PATH`, keeping different terminal windows independent.
 
-### 方式一：自动配置（推荐）
+### Option 1: Automatic Setup (Recommended)
 
-运行一条命令即可自动检测当前 Shell，并幂等地将初始化块写入对应的 rc / profile 文件：
+Run a single command to auto-detect your current shell and idempotently add the initialization block to its rc / profile file:
 
 ```sh
-# 启用 PATH 注入 + 切换目录自动读取 .nsh_version
+# Configure PATH and auto-switch versions from .nsh_version on cd
 nshvm init --use-on-cd
 ```
 
-常用选项（`nshvm setup` 为 `nshvm init` 的等价别名）：
+Common flags (`nshvm setup` is an alias for `nshvm init`):
 
 ```sh
-nshvm init --use-on-cd --dry-run          # 仅预览变更，不修改文件
-nshvm init --shell zsh --use-on-cd        # 手动指定目标 shell
-nshvm init --uninstall                    # 干净移除 nshvm 初始化块
+nshvm init --use-on-cd --dry-run          # Preview changes without modifying files
+nshvm init --shell zsh --use-on-cd        # Explicitly target a specific shell
+nshvm init --uninstall                    # Cleanly remove the nshvm init block
 ```
 
-### 方式二：手动配置
+### Option 2: Manual Setup
 
-如果不希望修改 rc 文件结构，可将对应命令手动添加到你的 Shell 配置文件中（去掉 `--use-on-cd` 则仅配置 `PATH`，不注册 `cd` hook）：
+If you prefer managing your rc file manually, add the snippet for your shell below (omit `--use-on-cd` to configure `PATH` only without registering a `cd` hook):
 
 <details open>
 <summary><strong>Bash</strong> (<code>~/.bashrc</code>)</summary>
@@ -95,7 +97,7 @@ eval "$(nshvm env --shell bash --use-on-cd)"
 </details>
 
 <details>
-<summary><strong>Zsh</strong> (<code>~/.zshrc</code> 或 <code>$ZDOTDIR/.zshrc</code>)</summary>
+<summary><strong>Zsh</strong> (<code>~/.zshrc</code> or <code>$ZDOTDIR/.zshrc</code>)</summary>
 
 ```zsh
 eval "$(nshvm env --shell zsh --use-on-cd)"
@@ -122,174 +124,174 @@ nshvm env --shell powershell --use-on-cd | Out-String | Invoke-Expression
 </details>
 
 > [!TIP]
-> `--shell` 可选值为 `bash`、`zsh`、`fish`、`powershell`（也接受 `pwsh` 别名）；省略时 `nshvm` 会根据 `$SHELL` / `$PSModulePath` 自动检测。配置完成后重启终端或 `source` 配置文件即可生效。
+> `--shell` accepts `bash`, `zsh`, `fish`, and `powershell` (or the `pwsh` alias). When omitted, `nshvm` auto-detects the shell from `$SHELL` / `$PSModulePath`. Restart your terminal or `source` the profile file for changes to take effect.
 
 ---
 
-## ⚡ 快速上手
+## ⚡ Quick Start
 
 ```sh
-# 安装最新稳定版，或一次并发安装多个版本
+# Install the latest stable version, or install multiple versions concurrently
 nshvm install --latest
 nshvm install 0.9.1 ^0.8 lts
 
-# 设置全局默认版本
+# Set the global default version
 nshvm default 0.9.1
 
-# 在当前会话切换版本（若未安装会自动下载并校验 SHA-256）
+# Switch versions in the current session (auto-downloads & verifies SHA-256 if missing)
 nshvm use 0.9.1
 nshvm use ^0.9
 
-# 为项目固定版本
+# Pin a version for a project
 echo "^0.9" > .nsh_version
-nshvm use                      # 自动读取 .nsh_version
+nshvm use                      # Automatically reads .nsh_version
 
-# 查看已安装版本与当前生效版本
+# List installed versions and inspect the active version
 nshvm list
 nshvm current
 ```
 
 ---
 
-## 📖 命令参考
+## 📖 Command Reference
 
-### 全局选项
+### Global Options
 
-以下选项可用于任意子命令：
+These options can be passed to any subcommand:
 
-| 选项 | 说明 |
+| Option | Description |
 | --- | --- |
-| `--token <TOKEN>` | 指定 GitHub Personal Access Token（用于 API 查询与资产下载） |
-| `--proxy <PROXY>` | 指定 HTTP/HTTPS 代理 URL（例如 `http://127.0.0.1:7890`） |
-| `-h, --help` | 查看帮助信息 |
-| `-V, --version` | 查看 `nshvm` 版本号 |
+| `--token <TOKEN>` | GitHub Personal Access Token for API requests and asset downloads |
+| `--proxy <PROXY>` | HTTP/HTTPS proxy URL (e.g. `http://127.0.0.1:7890`) |
+| `-h, --help` | Print help information |
+| `-V, --version` | Print `nshvm` version |
 
-### 子命令速查
+### Subcommands
 
-| 命令 | 说明 |
+| Command | Description |
 | --- | --- |
-| `nshvm install [VERSIONS]... [--latest]` | 安装一个或多个版本（支持版本号、semver range、别名、`lts`、`latest`），多版本时最高 4 路并发；`--latest` 安装最新稳定版 |
-| `nshvm use [VERSION] [--silent-if-unchanged]` | 在当前会话激活指定版本（省略时按优先级解析）；本地缺失时自动安装；`--silent-if-unchanged` 在版本未变化时静默输出 |
-| `nshvm env [--shell <SHELL>] [--use-on-cd]` | 输出 Shell 初始化脚本（配置 `PATH`、`NSHVM_MULTISHELL_PATH` 与可选 `cd` hook） |
-| `nshvm init [--shell <SHELL>] [--use-on-cd] [--dry-run] [--uninstall]` | 自动配置或清理 Shell rc 文件（别名：`nshvm setup`） |
-| `nshvm list` | 列出本地已安装的所有版本及其关联别名 |
-| `nshvm list-remote [--limit <LIMIT>]` | 列出 GitHub Releases 中的可用稳定版本（默认 `--limit 20`，自动过滤 draft 与 prerelease） |
-| `nshvm current` | 显示当前解析出的版本、来源、别名链路及是否已安装 |
-| `nshvm default [VERSION]` | 查看或设置全局默认版本（目标版本须已安装） |
-| `nshvm alias [NAME] [VERSION]` | 列出所有别名、查看指定别名或创建/更新别名 |
-| `nshvm unalias <NAME>` | 删除指定别名（也可用于清除 `default`） |
-| `nshvm uninstall <VERSION>` | 卸载本地已安装的版本（支持精确版本、semver range 或别名） |
-| `nshvm self-update [--check] [--version <VERSION>]` | 检查或更新 `nshvm` 自身；`--check` 仅检查不安装，`--version` 指定目标版本 |
+| `nshvm install [VERSIONS]... [--latest]` | Install one or more versions (exact version, semver range, alias, `lts`, `latest`) with up to 4 concurrent downloads; `--latest` installs the latest stable release |
+| `nshvm use [VERSION] [--silent-if-unchanged]` | Activate the target version in the current session (resolves by priority if omitted); auto-installs if missing locally; `--silent-if-unchanged` suppresses output when unchanged |
+| `nshvm env [--shell <SHELL>] [--use-on-cd]` | Print shell initialization script (sets `PATH`, `NSHVM_MULTISHELL_PATH`, and optional `cd` hook) |
+| `nshvm init [--shell <SHELL>] [--use-on-cd] [--dry-run] [--uninstall]` | Automatically configure or remove shell rc integration (alias: `nshvm setup`) |
+| `nshvm list` | List all locally installed versions and their associated aliases |
+| `nshvm list-remote [--limit <LIMIT>]` | List available stable releases from GitHub Releases (default `--limit 20`; drafts and prereleases are filtered out) |
+| `nshvm current` | Show the resolved version, resolution source, alias chain, and installation status |
+| `nshvm default [VERSION]` | Show or set the global default version (target version must be installed) |
+| `nshvm alias [NAME] [VERSION]` | List all aliases, inspect an alias, or create/update an alias |
+| `nshvm unalias <NAME>` | Remove an alias (can also be used to clear `default`) |
+| `nshvm uninstall <VERSION>` | Uninstall a locally installed version (accepts exact version, semver range, or alias) |
+| `nshvm self-update [--check] [--version <VERSION>]` | Check for updates or update `nshvm` itself; `--check` checks without installing, `--version` targets a specific release |
 
 ---
 
-## 🧭 版本解析与别名
+## 🧭 Version Resolution & Aliases
 
-### 解析优先级
+### Resolution Priority
 
-当不带版本参数运行 `nshvm use`、`nshvm current` 或启动新的 Shell 会话时，`nshvm` 按以下优先级从高到低解析目标版本：
+When running `nshvm use` or `nshvm current` without an explicit version argument, or when starting a new shell session, `nshvm` resolves the version from highest to lowest priority:
 
 ```mermaid
 flowchart LR
-    A["1. NSH_VERSION 环境变量"] -->|未设置| B["2. 向上查找 .nsh_version"]
-    B -->|未找到| C["3. default 别名 (~/.config/nshvm/default)"]
-    C --> D["解析别名链 / Semver / 关键字"]
-    A -->|已设置| D
-    B -->|已找到| D
+    A["1. NSH_VERSION env var"] -->|unset| B["2. Walk up for .nsh_version"]
+    B -->|not found| C["3. default alias (~/.config/nshvm/default)"]
+    C --> D["Resolve alias chain / Semver / keyword"]
+    A -->|set| D
+    B -->|found| D
 ```
 
-1. **`NSH_VERSION` 环境变量**（最高优先级，适合临时覆盖或 CI 脚本）
-2. **`.nsh_version` 文件**（从当前工作目录逐级向上查找最近的 `.nsh_version`）
-3. **`default` 别名**（位于 `~/.config/nshvm/default`，通过 `nshvm default <version>` 或 `nshvm alias default <spec>` 设置）
+1. **`NSH_VERSION` environment variable** (highest priority; ideal for temporary overrides or CI scripts)
+2. **`.nsh_version` file** (walks upward from the current working directory to find the nearest `.nsh_version`)
+3. **`default` alias** (stored at `~/.config/nshvm/default`, configured via `nshvm default <version>` or `nshvm alias default <spec>`)
 
-### 支持的版本规范
+### Supported Version Specs
 
-CLI 参数、`NSH_VERSION`、`.nsh_version` 文件以及别名目标均支持以下写法：
+CLI arguments, `NSH_VERSION`, `.nsh_version` files, and alias targets all support the following specs:
 
-| 类型 | 示例 | 解析行为 |
+| Type | Examples | Resolution Behavior |
 | --- | --- | --- |
-| 精确版本 | `0.9.1`、`v0.9.1` | 匹配对应的 `MAJOR.MINOR.PATCH` |
-| Semver Range | `^0.9`、`~0.8.0`、`0.9`、`>=0.8.0 <0.9.0` | 优先选择本地已安装的最高满足版本；本地无匹配时再查询远端发布列表 |
-| `latest` | `latest` | 解析为远端最新稳定版（离线执行 `use`/`current` 时回退到本地最高版本） |
-| `lts` | `lts` | 解析为远端最新 LTS 稳定版（若远端未标记 LTS，则回退到最新稳定版） |
-| 自定义别名 | `prod`、`stable`、`default` | 递归展开别名链并自动检测循环引用 |
+| Exact version | `0.9.1`, `v0.9.1` | Matches the exact `MAJOR.MINOR.PATCH` release |
+| Semver range | `^0.9`, `~0.8.0`, `0.9`, `>=0.8.0 <0.9.0` | Picks the highest matching locally installed version first; falls back to remote releases if none matches locally |
+| `latest` | `latest` | Resolves to the latest remote stable release (falls back to the highest local version when offline for `use`/`current`) |
+| `lts` | `lts` | Resolves to the latest remote LTS stable release (falls back to the latest stable release if no LTS tag exists) |
+| Custom alias | `prod`, `stable`, `default` | Recursively expands alias chains with automatic cycle detection |
 
-### 别名管理示例
+### Alias Examples
 
 ```sh
-# 创建别名（可指向精确版本、semver range、lts/latest 或其他别名）
+# Create aliases (can point to exact versions, semver ranges, lts/latest, or other aliases)
 nshvm alias stable ^0.9
 nshvm alias prod stable
 
-# 查看与使用别名
-nshvm alias                # 列出所有别名（包含 default）
-nshvm alias prod           # 查看单个别名
-nshvm use prod             # 按别名链解析并激活
+# Inspect and use aliases
+nshvm alias                # List all aliases (including default)
+nshvm alias prod           # Show a single alias
+nshvm use prod             # Resolve alias chain and activate
 
-# 删除别名
+# Remove an alias
 nshvm unalias prod
 ```
 
 > [!NOTE]
-> 别名名称须以字母开头（不能以 `v<数字>` 开头），仅允许 `[A-Za-z0-9._-]`，不能为 `latest` 或 `lts`，且不可包含 `..` 或以 `.` 结尾。
+> Alias names must start with a letter (cannot start with `v<digit>`), contain only `[A-Za-z0-9._-]`, cannot be `latest` or `lts`, and cannot contain `..` or end with `.`.
 
 ---
 
-## ⚙️ 配置与环境变量
+## ⚙️ Configuration & Environment Variables
 
-### 配置文件 (`config.toml`)
+### Configuration File (`config.toml`)
 
-默认路径为 `~/.config/nshvm/config.toml`（Windows 为 `%USERPROFILE%\.config\nshvm\config.toml`，可通过 `NSHVM_CONFIG_DIR` 覆盖）：
+Default path: `~/.config/nshvm/config.toml` (`%USERPROFILE%\.config\nshvm\config.toml` on Windows; overridable via `NSHVM_CONFIG_DIR`):
 
 ```toml
-# GitHub Personal Access Token（也支持写作 github_token）
+# GitHub Personal Access Token (also accepts github_token)
 token = "ghp_xxxxxxxxxxxxxxxxxxxx"
 
-# HTTP / HTTPS 代理地址
+# HTTP / HTTPS proxy URL
 proxy = "http://127.0.0.1:7890"
 ```
 
-**优先级规则：**
+**Precedence rules:**
 
-- **Token**：`--token` > `GITHUB_TOKEN` > `GH_TOKEN` > `config.toml`（`token` / `github_token`）> 触发限流时自动调用 `gh auth token` 回退重试
-- **Proxy**：`--proxy` > `config.toml`（`proxy`）> `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（兼容小写，并遵循 `NO_PROXY` / `no_proxy`）
+- **Token**: `--token` > `GITHUB_TOKEN` > `GH_TOKEN` > `config.toml` (`token` / `github_token`) > automatic `gh auth token` fallback on rate limit
+- **Proxy**: `--proxy` > `config.toml` (`proxy`) > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (lowercase supported; respects `NO_PROXY` / `no_proxy`)
 
-### 环境变量清单
+### Environment Variables
 
-| 环境变量 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `NSH_VERSION` | — | 指定当前解析的 `nsh` 版本规范，优先级最高 |
-| `NSHVM_DATA_DIR` | macOS/Linux: `~/.local/share/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | 数据目录，存放已安装版本、multishell 软链与 `current` |
-| `NSHVM_CONFIG_DIR` | macOS/Linux: `~/.config/nshvm`<br>Windows: `%USERPROFILE%\.config\nshvm` | 配置目录，存放 `config.toml`、`default` 与 `aliases/` |
-| `NSHVM_MULTISHELL_PATH` | 由 `nshvm env` 自动设置 | 当前 Shell 会话的 multishell 符号链接路径 |
-| `GITHUB_TOKEN` / `GH_TOKEN` | — | GitHub API 与下载鉴权 Token |
-| `NSHVM_NO_GH_AUTH` | `false` | 设为 `1` / `true` / `yes` / `on` 时禁用限流后的 `gh auth token` 自动回退 |
-| `NSHVM_GH_BIN` | `gh` | 自定义 `gh` CLI 可执行文件路径 |
-| `NSHVM_GH_TIMEOUT_MS` | `3000` | 调用 `gh auth token` 的超时时间（毫秒） |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | 标准网络代理环境变量（同时支持小写形式） |
-| `NSHVM_RELEASES_BASE` | `longbridge/nsh` GitHub Releases | 自定义 `nsh` 发布源（HTTP/HTTPS 镜像 URL 或本地目录路径） |
-| `NSHVM_SELF_UPDATE_BASE` | `AkaraChen/nshvm` GitHub Releases | 自定义 `nshvm self-update` 发布源 |
-| `NSHVM_SELF_UPDATE_TARGET` | 当前 `nshvm` 可执行文件路径 | 覆盖 `self-update` 替换的目标路径 |
+| `NSH_VERSION` | — | Overrides the resolved `nsh` version spec with highest priority |
+| `NSHVM_DATA_DIR` | macOS/Linux: `~/.local/share/nshvm`<br>Windows: `%LOCALAPPDATA%\nshvm` | Data directory storing installed versions, multishell symlinks, and `current` |
+| `NSHVM_CONFIG_DIR` | macOS/Linux: `~/.config/nshvm`<br>Windows: `%USERPROFILE%\.config\nshvm` | Config directory storing `config.toml`, `default`, and `aliases/` |
+| `NSHVM_MULTISHELL_PATH` | Set automatically by `nshvm env` | Multishell symlink path for the current shell session |
+| `GITHUB_TOKEN` / `GH_TOKEN` | — | Authentication token for GitHub API and asset downloads |
+| `NSHVM_NO_GH_AUTH` | `false` | Set to `1` / `true` / `yes` / `on` to disable `gh auth token` fallback on rate limit |
+| `NSHVM_GH_BIN` | `gh` | Custom path to the `gh` CLI executable |
+| `NSHVM_GH_TIMEOUT_MS` | `3000` | Timeout (in milliseconds) when invoking `gh auth token` |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | Standard network proxy environment variables (lowercase also supported) |
+| `NSHVM_RELEASES_BASE` | `longbridge/nsh` GitHub Releases | Custom `nsh` release source (HTTP/HTTPS mirror URL or local directory path) |
+| `NSHVM_SELF_UPDATE_BASE` | `AkaraChen/nshvm` GitHub Releases | Custom release source for `nshvm self-update` |
+| `NSHVM_SELF_UPDATE_TARGET` | Current `nshvm` executable path | Overrides the target binary path replaced by `self-update` |
 
-### 目录布局
+### Directory Layout
 
 ```text
 ~/.local/share/nshvm/          # $NSHVM_DATA_DIR
 ├── versions/
-│   ├── 0.8.4/                 # 已安装的各版本 nsh
+│   ├── 0.8.4/                 # Installed nsh versions
 │   └── 0.9.1/
-├── multishells/               # 每个 Shell 会话独立的符号链接
-└── current -> versions/0.9.1  # 默认/无 multishell 环境下的符号链接
+├── multishells/               # Per-shell isolated symlinks
+└── current -> versions/0.9.1  # Default / non-multishell symlink
 
 ~/.config/nshvm/               # $NSHVM_CONFIG_DIR
-├── config.toml                # token / proxy 配置
-├── default                    # 默认版本（与 alias 机制统一）
-└── aliases/                   # 自定义持久化别名
+├── config.toml                # token / proxy settings
+├── default                    # Default version (unified with aliases)
+└── aliases/                   # Custom persistent aliases
 ```
 
 ---
 
-## 🛠️ 本地开发
+## 🛠️ Development
 
 ```sh
 git clone https://github.com/AkaraChen/nshvm.git
