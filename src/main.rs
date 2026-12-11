@@ -18,7 +18,11 @@ fn main() {
     })();
 
     match result {
-        Ok(output) => println!("{output}"),
+        Ok(output) => {
+            if !output.is_empty() {
+                println!("{output}");
+            }
+        }
         Err(err) => {
             eprintln!("error: {err}");
             process::exit(1);

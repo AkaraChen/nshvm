@@ -1,9 +1,14 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::version::Version;
 use crate::Result;
+
+static MULTISHELL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -40,6 +45,30 @@ impl Paths {
 
     pub fn default_file(&self) -> PathBuf {
         self.config_dir.join("default")
+    }
+
+    pub fn multishells_dir(&self) -> PathBuf {
+        self.data_dir.join("multishells")
+    }
+
+    pub fn current_link(&self) -> PathBuf {
+        self.data_dir.join("current")
+    }
+
+    pub fn multishell_path_from_env() -> Option<PathBuf> {
+        env_dir("NSHVM_MULTISHELL_PATH")
+    }
+
+    pub fn next_multishell_path(&self) -> Result<PathBuf> {
+        let dir = self.multishells_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("create multishells dir: {e}"))?;
+        let pid = process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = MULTISHELL_SEQ.fetch_add(1, Ordering::Relaxed);
+        Ok(dir.join(format!("{pid}_{nanos}_{seq}")))
     }
 
     pub fn bin_name() -> &'static str {
@@ -85,4 +114,54 @@ fn env_dir(k: &str) -> Option<PathBuf> {
 
 fn req_env(k: &str) -> Result<PathBuf> {
     env_dir(k).ok_or_else(|| format!("{k} is not set"))
+}
+
+pub fn update_symlink(link: &Path, target: &Path) -> Result<()> {
+    let parent = link
+        .parent()
+        .ok_or_else(|| format!("symlink path has no parent: {}", link.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let seq = MULTISHELL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".nshvm-link-{}-{seq}", process::id()));
+        let _ = fs::remove_file(&tmp);
+        symlink(target, &tmp).map_err(|e| {
+            format!(
+                "create symlink {} -> {}: {e}",
+                tmp.display(),
+                target.display()
+            )
+        })?;
+        if let Err(e) = fs::rename(&tmp, link) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "update symlink {} -> {}: {e}",
+                link.display(),
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_dir;
+        if let Ok(meta) = fs::symlink_metadata(link) {
+            if meta.is_dir() {
+                fs::remove_dir(link).map_err(|e| format!("remove {}: {e}", link.display()))?;
+            } else {
+                fs::remove_file(link).map_err(|e| format!("remove {}: {e}", link.display()))?;
+            }
+        }
+        symlink_dir(target, link).map_err(|e| {
+            format!(
+                "create symlink {} -> {}: {e}",
+                link.display(),
+                target.display()
+            )
+        })
+    }
 }
