@@ -1,5 +1,7 @@
 pub mod alias;
 pub mod cli;
+pub mod config;
+pub mod net;
 pub mod paths;
 pub mod release;
 pub mod self_update;

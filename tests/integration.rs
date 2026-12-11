@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use flate2::{write::GzEncoder, Compression};
+use nshvm::net::HttpClient;
 use nshvm::paths::Paths;
 use nshvm::release::{asset_name_for, download_and_install, sha256_file, ReleaseSource};
 use nshvm::self_update;
@@ -378,11 +379,12 @@ fn list_remote_filters_leading_prerelease_and_draft_across_pages() {
     items.push(r#"{"tag_name":"v0.7.0"}"#.into());
 
     let (addr, recorded, handle) = spawn_mock_github_releases(items);
-    let src = ReleaseSource::Http {
-        api: format!("http://{addr}"),
-        dl: format!("http://{addr}/download"),
-        github: true,
-    };
+    let src = ReleaseSource::http(
+        format!("http://{addr}"),
+        format!("http://{addr}/download"),
+        true,
+        Arc::new(HttpClient::default()),
+    );
 
     assert_eq!(src.fetch_releases(0).unwrap(), vec![]);
     assert!(recorded.lock().unwrap().is_empty());
@@ -416,11 +418,12 @@ fn list_remote_filters_leading_prerelease_and_draft_across_pages() {
         r#"{"tag_name":"v0.8.0"}"#.into(),
     ];
     let (addr2, recorded2, handle2) = spawn_mock_github_releases(single_page_items);
-    let src2 = ReleaseSource::Http {
-        api: format!("http://{addr2}"),
-        dl: format!("http://{addr2}/download"),
-        github: true,
-    };
+    let src2 = ReleaseSource::http(
+        format!("http://{addr2}"),
+        format!("http://{addr2}/download"),
+        true,
+        Arc::new(HttpClient::default()),
+    );
     assert_eq!(
         src2.fetch_releases(1).unwrap(),
         vec![Version::parse("0.9.0").unwrap()]
