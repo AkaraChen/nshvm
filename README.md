@@ -26,7 +26,7 @@ Inspired by [`fnm`](https://github.com/Schniz/fnm) — a single cross-platform s
 - **Major Shells & Auto-Switch on `cd`** — Native support for **Bash**, **Zsh**, **Fish**, and **PowerShell** with per-shell `multishell` symlinks for session isolation; enable automatic version switching on directory change with one command (`nshvm init --use-on-cd`).
 - **Strict SHA-256 Verification** — Both `nsh` installations and `nshvm self-update` verify the release `.sha256` checksum and abort immediately while cleaning up temporary files on any mismatch.
 - **Smart GitHub Token & Rate-Limit Fallback** — Supports `--token`, `GITHUB_TOKEN` / `GH_TOKEN`, and `config.toml`; when an anonymous request hits GitHub API rate limits (HTTP 403/429), `nshvm` automatically fetches a token via `gh auth token` and retries seamlessly.
-- **Full Proxy & System Proxy Support** — Supports `--proxy`, `config.toml`, standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables, and automatic OS System Proxy detection (macOS SystemConfiguration, Windows Internet Settings, Linux GNOME/KDE desktop proxy) for both HTTP/HTTPS and SOCKS5 proxies.
+- **Full Proxy & System Proxy Support** — Supports `--proxy`, `config.toml`, standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables, and automatic OS System Proxy detection (macOS SystemConfiguration, Windows Internet Settings, Linux environment proxies) for both HTTP/HTTPS and SOCKS5 proxies.
 - **Built-In Self-Update** — Check for updates or switch `nshvm` itself to a specific version via `nshvm self-update` with atomic binary replacement.
 
 ---
@@ -296,7 +296,7 @@ proxy = "http://127.0.0.1:7890"
 **Precedence rules:**
 
 - **Token**: `--token` > `GITHUB_TOKEN` > `GH_TOKEN` > `config.toml` (`token` / `github_token`) > automatic `gh auth token` fallback on rate limit
-- **Proxy**: `--proxy` > `config.toml` (`proxy`) > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (lowercase supported) > **OS System Proxy** (macOS SystemConfiguration, Windows `Internet Settings` registry, Linux GNOME `gsettings` / KDE `kioslaverc`). Both environment and OS system proxies support HTTP/HTTPS and SOCKS5 (`socks5://` / `socks5h://`) and respect `NO_PROXY` as well as OS bypass lists (`ExceptionsList`, `ProxyOverride`, `ignore-hosts`). Set `NSHVM_NO_SYSTEM_PROXY=1` to disable OS system proxy detection.
+- **Proxy**: `--proxy` > `config.toml` (`proxy`) > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (lowercase supported) > **OS System Proxy** (powered by `reqwest`'s `system-proxy`: macOS SystemConfiguration, Windows `Internet Settings` registry, Linux environment proxies). Both environment and OS system proxies support HTTP/HTTPS and SOCKS5 (`socks5://` / `socks5h://`) and respect `NO_PROXY` as well as OS bypass lists. Set `NSHVM_NO_SYSTEM_PROXY=1` to disable OS system proxy detection.
 
 ### Environment Variables
 

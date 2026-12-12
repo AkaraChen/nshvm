@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 flate2 = "1"
 indicatif = "0.18"
-ipnet = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "socks", "system-proxy"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,13 +18,4 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
 toml = "0.8"
-ureq = { version = "2", features = ["socks-proxy"] }
-url = "2"
-wildmatch = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-system-configuration = "0.8"
-
-[target.'cfg(windows)'.dependencies]
-winreg = "0.56"

@@ -20,7 +20,6 @@ use nshvm::net::{HttpClient, NetworkConfig};
 use nshvm::paths::Paths;
 use nshvm::release::{ReleaseBackend, ReleaseInfo};
 use nshvm::self_update;
-use nshvm::sysproxy::{normalize_proxy_url, SystemProxyConfig};
 use nshvm::version::Version;
 
 fn spawn_auth_server(accept_token: Option<&str>, rl_status: u16, reset_ts: u64) -> MockServer {
@@ -83,43 +82,22 @@ fn config_toml_parse_proxy_rules_and_token_redaction() {
     assert_eq!(cfg.token.as_deref(), Some("ghp_config_token_123"));
     assert_eq!(cfg.proxy.as_deref(), Some("http://127.0.0.1:7890"));
 
-    let net = NetworkConfig {
-        env_http_proxy: Some("http://http-proxy:8080".into()),
-        env_https_proxy: Some("http://https-proxy:8443".into()),
-        env_all_proxy: Some("http://all-proxy:1080".into()),
-        env_no_proxy: Some("localhost, 127.0.0.1, .internal.example.com, bypass.org:9000".into()),
-        ..Default::default()
-    };
-    for (url, want) in [
-        (
-            "https://api.github.com/repos/longbridge/nsh/releases",
-            Some("http://https-proxy:8443"),
-        ),
-        (
-            "http://example.com/releases.json",
-            Some("http://http-proxy:8080"),
-        ),
-        ("http://localhost:8080/releases.json", None),
-        ("http://127.0.0.1:12345/test", None),
-        ("https://api.internal.example.com/v1", None),
-        (
-            "https://notinternal.example.com/v1",
-            Some("http://https-proxy:8443"),
-        ),
-        ("http://bypass.org:9000/a", None),
-        ("http://bypass.org:8080/a", Some("http://http-proxy:8080")),
+    // Verify reqwest accepts HTTP, HTTPS, SOCKS4, SOCKS4A, SOCKS5, SOCKS5H, and authenticated proxy URLs
+    for raw in [
+        "http://127.0.0.1:7890",
+        "http://user:pass@127.0.0.1:7890",
+        "https://127.0.0.1:7890",
+        "socks4://127.0.0.1:1080",
+        "socks4a://127.0.0.1:1080",
+        "socks5://127.0.0.1:7891",
+        "socks5://user:pass@127.0.0.1:7891",
+        "socks5h://127.0.0.1:7891",
     ] {
-        assert_eq!(net.proxy_for_url(url), want, "url={url}");
+        assert!(
+            reqwest::Proxy::all(raw).is_ok(),
+            "expected reqwest::Proxy::all to accept {raw}"
+        );
     }
-
-    let explicit = NetworkConfig {
-        proxy: Some("http://custom-proxy:9999".into()),
-        ..net
-    };
-    assert_eq!(
-        explicit.proxy_for_url("http://127.0.0.1:12345/test"),
-        Some("http://custom-proxy:9999")
-    );
 
     let secret = "ghp_super_secret_never_leak_987654";
     let with_tok = NetworkConfig {
@@ -690,190 +668,48 @@ fn status_logs_go_to_stderr_without_polluting_stdout_across_install_use_and_self
 }
 
 #[test]
-fn system_proxy_priority_bypass_no_proxy_and_disable_flag() {
-    let sys = SystemProxyConfig {
-        http_proxy: Some("http://sys-http:7890".into()),
-        https_proxy: Some("http://sys-https:7891".into()),
-        socks_proxy: Some("socks5://sys-socks:7892".into()),
-        bypass: vec![
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "*.local".into(),
-            "192.168.*".into(),
-            "10.0.0.0/8".into(),
-        ],
-        exclude_simple: true,
-    };
-
-    // 1. OS System Proxy used when no explicit or env proxy is set
-    let sys_only = NetworkConfig {
-        system_proxy: Some(sys.clone()),
-        ..Default::default()
-    };
-    assert_eq!(
-        sys_only.proxy_for_url("https://api.github.com/repos/longbridge/nsh/releases"),
-        Some("http://sys-https:7891")
-    );
-    assert_eq!(
-        sys_only.proxy_for_url("http://example.com/file"),
-        Some("http://sys-http:7890")
-    );
-    // System bypass & exclude_simple rules yield direct connection (None)
-    for direct in [
-        "http://localhost:8080/releases.json",
-        "http://127.0.0.1:12345/releases.json",
-        "http://intranet/releases.json",
-        "https://printer.local/status",
-        "http://192.168.1.10/api",
-        "https://10.20.30.40/api",
-    ] {
-        assert_eq!(sys_only.proxy_for_url(direct), None, "url={direct}");
-    }
-
-    // 2. System SOCKS5 fallback when scheme-specific HTTP/HTTPS system proxy is absent
-    let socks_sys = NetworkConfig {
-        system_proxy: Some(SystemProxyConfig {
-            socks_proxy: Some("socks5://127.0.0.1:1080".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        socks_sys.proxy_for_url("https://api.github.com/releases"),
-        Some("socks5://127.0.0.1:1080")
-    );
-    assert_eq!(
-        socks_sys.proxy_for_url("http://example.com/releases"),
-        Some("socks5://127.0.0.1:1080")
-    );
-
-    // 3. NO_PROXY overrides BOTH env proxy and OS system proxy
-    let with_no_proxy = NetworkConfig {
-        env_no_proxy: Some("github.com, 172.16.0.0/12".into()),
-        system_proxy: Some(sys.clone()),
-        ..Default::default()
-    };
-    assert_eq!(
-        with_no_proxy.proxy_for_url("https://api.github.com/releases"),
-        None
-    );
-    assert_eq!(
-        with_no_proxy.proxy_for_url("https://172.16.5.4/releases"),
-        None
-    );
-    assert_eq!(
-        with_no_proxy.proxy_for_url("https://example.org/releases"),
-        Some("http://sys-https:7891")
-    );
-
-    // 4. Env proxy takes precedence over OS system proxy (scheme-scoped)
-    let env_over_sys = NetworkConfig {
-        env_https_proxy: Some("http://env-https:8443".into()),
-        system_proxy: Some(sys.clone()),
-        ..Default::default()
-    };
-    assert_eq!(
-        env_over_sys.proxy_for_url("https://api.github.com/releases"),
-        Some("http://env-https:8443")
-    );
-    // Unset HTTP_PROXY still falls back to OS system HTTP proxy
-    assert_eq!(
-        env_over_sys.proxy_for_url("http://example.com/releases"),
-        Some("http://sys-http:7890")
-    );
-
-    // 5. Explicit proxy (--proxy / config.toml) takes precedence over env & OS system proxy
-    let explicit_over_all = NetworkConfig {
-        proxy: Some("socks5://explicit:9999".into()),
-        env_https_proxy: Some("http://env-https:8443".into()),
-        env_no_proxy: Some("*".into()),
-        system_proxy: Some(sys.clone()),
-        ..Default::default()
-    };
-    assert_eq!(
-        explicit_over_all.proxy_for_url("https://api.github.com/releases"),
-        Some("socks5://explicit:9999")
-    );
-
-    // 6. no_system_proxy disables OS system proxy completely
-    let disabled = NetworkConfig {
-        no_system_proxy: true,
-        system_proxy: Some(sys),
-        ..Default::default()
-    };
-    assert_eq!(
-        disabled.proxy_for_url("https://api.github.com/releases"),
-        None
-    );
-    assert_eq!(disabled.proxy_for_url("http://example.com/releases"), None);
-}
-
-#[test]
 fn http_and_socks5_proxy_routing_bypass_and_cli_precedence() {
-    // Verify ureq accepts HTTP, SOCKS4, SOCKS5, SOCKS5H (normalized), and authenticated proxy URLs
-    for raw in [
-        "http://127.0.0.1:7890",
-        "http://user:pass@127.0.0.1:7890",
-        "socks5://127.0.0.1:7891",
-        "socks5://user:pass@127.0.0.1:7891",
-        "socks5h://127.0.0.1:7891",
-        "socks://127.0.0.1:7891",
-        "socks4://127.0.0.1:1080",
-    ] {
-        let normalized = normalize_proxy_url(raw);
-        assert!(
-            ureq::Proxy::new(&normalized).is_ok(),
-            "expected ureq::Proxy::new to accept {raw} (normalized: {normalized})"
-        );
-    }
-
     let srv = spawn_release_server("nsh", &[("0.9.0", false)]);
     let releases_url = format!("{}/releases.json", srv.url());
 
-    // 1. HttpClient routes via SystemProxyConfig HTTP proxy, and bypasses when in bypass/NO_PROXY/disabled
+    // 1. HttpClient with no_system_proxy honors env HTTP_PROXY and NO_PROXY (exact & CIDR)
     let http_proxy = MockProxy::spawn();
-    let client_sys_http = HttpClient::new(NetworkConfig {
-        system_proxy: Some(SystemProxyConfig {
-            http_proxy: Some(http_proxy.url()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let body = client_sys_http.get_text(&releases_url, None).unwrap();
-    assert!(body.contains("v0.9.0") && http_proxy.hits() == 1);
-
-    let client_sys_bypass = HttpClient::new(NetworkConfig {
-        system_proxy: Some(SystemProxyConfig {
-            http_proxy: Some(http_proxy.url()),
-            bypass: vec!["127.0.0.0/8".into()],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let body = client_sys_bypass.get_text(&releases_url, None).unwrap();
-    assert!(body.contains("v0.9.0") && http_proxy.hits() == 1);
-
-    let client_sys_disabled = HttpClient::new(NetworkConfig {
+    let client_env_http = HttpClient::new(NetworkConfig {
         no_system_proxy: true,
-        system_proxy: Some(SystemProxyConfig {
-            http_proxy: Some(http_proxy.url()),
-            ..Default::default()
-        }),
+        env_http_proxy: Some(http_proxy.url()),
         ..Default::default()
     });
-    let body = client_sys_disabled.get_text(&releases_url, None).unwrap();
+    let body = client_env_http.get_text(&releases_url, None).unwrap();
     assert!(body.contains("v0.9.0") && http_proxy.hits() == 1);
 
-    // 2. HttpClient routes real HTTP traffic through a local SOCKS5 proxy (both socks5:// and socks5h://)
-    let socks_proxy = MockSocks5Proxy::spawn();
-    let client_sys_socks = HttpClient::new(NetworkConfig {
-        system_proxy: Some(SystemProxyConfig {
-            socks_proxy: Some(socks_proxy.url()),
-            ..Default::default()
-        }),
+    let client_no_proxy_cidr = HttpClient::new(NetworkConfig {
+        no_system_proxy: true,
+        env_http_proxy: Some(http_proxy.url()),
+        env_no_proxy: Some("127.0.0.0/8".into()),
         ..Default::default()
     });
-    let body = client_sys_socks.get_text(&releases_url, None).unwrap();
+    let body = client_no_proxy_cidr.get_text(&releases_url, None).unwrap();
+    assert!(body.contains("v0.9.0") && http_proxy.hits() == 1);
+
+    // Explicit proxy overrides NO_PROXY=*
+    let client_explicit_over_no_proxy = HttpClient::new(NetworkConfig {
+        proxy: Some(http_proxy.url()),
+        no_system_proxy: true,
+        env_no_proxy: Some("*".into()),
+        ..Default::default()
+    });
+    let body = client_explicit_over_no_proxy
+        .get_text(&releases_url, None)
+        .unwrap();
+    assert!(body.contains("v0.9.0") && http_proxy.hits() == 2);
+
+    // 2. HttpClient routes real HTTP traffic through local SOCKS5 proxy (both socks5:// and socks5h://)
+    let socks_proxy = MockSocks5Proxy::spawn();
+    let client_socks5 = HttpClient::new(NetworkConfig {
+        proxy: Some(socks_proxy.url()),
+        ..Default::default()
+    });
+    let body = client_socks5.get_text(&releases_url, None).unwrap();
     assert!(body.contains("v0.9.0") && socks_proxy.hits() == 1);
 
     let client_socks5h = HttpClient::new(NetworkConfig {
@@ -883,7 +719,17 @@ fn http_and_socks5_proxy_routing_bypass_and_cli_precedence() {
     let body = client_socks5h.get_text(&releases_url, None).unwrap();
     assert!(body.contains("v0.9.0") && socks_proxy.hits() == 2);
 
-    // 3. CLI end-to-end: --proxy > config.toml > HTTP_PROXY, NO_PROXY direct, and SOCKS5 via --proxy
+    let client_all_proxy_socks = HttpClient::new(NetworkConfig {
+        no_system_proxy: true,
+        env_all_proxy: Some(socks_proxy.url()),
+        ..Default::default()
+    });
+    let body = client_all_proxy_socks
+        .get_text(&releases_url, None)
+        .unwrap();
+    assert!(body.contains("v0.9.0") && socks_proxy.hits() == 3);
+
+    // 3. CLI end-to-end: --proxy > config.toml > HTTP_PROXY, NO_PROXY direct, SOCKS5, and default system-proxy path
     let f = Fixture::new();
     let proxy_cli = MockProxy::spawn();
     let proxy_cfg = MockProxy::spawn();
@@ -934,7 +780,7 @@ fn http_and_socks5_proxy_routing_bypass_and_cli_precedence() {
         .unwrap();
     assert!(out.status.success() && text(&out.stdout) == "v0.9.0" && proxy_env.hits() == 0);
 
-    // CLI --proxy with socks5:// routes through MockSocks5Proxy
+    // CLI --proxy with socks5:// and socks5h:// routes through MockSocks5Proxy
     let before_socks = socks_proxy.hits();
     let out = f
         .run_base(&["--proxy", &socks_proxy.url(), "list-remote"], &srv.url())
@@ -945,45 +791,33 @@ fn http_and_socks5_proxy_routing_bypass_and_cli_precedence() {
             && text(&out.stdout) == "v0.9.0"
             && socks_proxy.hits() == before_socks + 1
     );
-}
 
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_cli_system_proxy_detection_and_no_system_proxy_env_switch() {
-    let f = Fixture::new();
-    let srv = spawn_release_server("nsh", &[("0.9.0", false)]);
-    let proxy = MockProxy::spawn();
-
-    // Write a KDE kioslaverc in the fixture's isolated XDG_CONFIG_HOME
-    let xdg_cfg = f.home.join(".config");
-    fs::create_dir_all(&xdg_cfg).unwrap();
-    fs::write(
-        xdg_cfg.join("kioslaverc"),
-        format!("[Proxy Settings]\nProxyType=1\nhttpProxy={}\n", proxy.url()),
-    )
-    .unwrap();
-
-    // Without NSHVM_NO_SYSTEM_PROXY (and with empty PATH so host gsettings isn't picked up),
-    // nshvm detects the KDE system proxy and routes through MockProxy.
-    let mut cmd = f.run_base(&["list-remote"], &srv.url());
-    cmd.env_remove("NSHVM_NO_SYSTEM_PROXY")
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .env("PATH", &f.bin_dir);
-    let out = cmd.output().unwrap();
+    let out = f
+        .run_base(
+            &["--proxy", &socks_proxy.socks5h_url(), "list-remote"],
+            &srv.url(),
+        )
+        .output()
+        .unwrap();
     assert!(
-        out.status.success() && text(&out.stdout) == "v0.9.0" && proxy.hits() == 1,
-        "stdout={:?} stderr={:?} hits={}",
-        text(&out.stdout),
-        text(&out.stderr),
-        proxy.hits()
+        out.status.success()
+            && text(&out.stdout) == "v0.9.0"
+            && socks_proxy.hits() == before_socks + 2
     );
 
-    // With NSHVM_NO_SYSTEM_PROXY=1, system proxy detection is disabled -> direct connection
-    let mut cmd_disabled = f.run_base(&["list-remote"], &srv.url());
-    cmd_disabled
-        .env("NSHVM_NO_SYSTEM_PROXY", "1")
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .env("PATH", &f.bin_dir);
-    let out = cmd_disabled.output().unwrap();
-    assert!(out.status.success() && text(&out.stdout) == "v0.9.0" && proxy.hits() == 1);
+    // Without NSHVM_NO_SYSTEM_PROXY, default reqwest system-proxy path still honors HTTP_PROXY and NO_PROXY
+    let mut cmd_sys = f.run_base(&["list-remote"], &srv.url());
+    cmd_sys
+        .env_remove("NSHVM_NO_SYSTEM_PROXY")
+        .env("HTTP_PROXY", proxy_env.url());
+    let out = cmd_sys.output().unwrap();
+    assert!(out.status.success() && text(&out.stdout) == "v0.9.0" && proxy_env.hits() == 1);
+
+    let mut cmd_sys_bypass = f.run_base(&["list-remote"], &srv.url());
+    cmd_sys_bypass
+        .env_remove("NSHVM_NO_SYSTEM_PROXY")
+        .env("HTTP_PROXY", proxy_env.url())
+        .env("NO_PROXY", "127.0.0.1");
+    let out = cmd_sys_bypass.output().unwrap();
+    assert!(out.status.success() && text(&out.stdout) == "v0.9.0" && proxy_env.hits() == 1);
 }

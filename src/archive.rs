@@ -26,7 +26,7 @@ pub(crate) fn status_log(multi: Option<&MultiProgress>, msg: &str) {
 }
 
 pub struct AssetStream {
-    pub reader: Box<dyn Read + Send + Sync>,
+    pub reader: Box<dyn Read + Send>,
     pub len: Option<u64>,
 }
 
