@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use clap::ValueEnum;
 
-use crate::paths::env_dir;
+use crate::paths::{env_dir, home_dir};
 use crate::Result;
 
 pub const BLOCK_START: &str = "# >>> nshvm initialize >>>";
@@ -125,7 +125,7 @@ impl Shell {
     }
 
     pub fn rc_path(self) -> Result<PathBuf> {
-        let home = dirs::home_dir().context("could not determine home directory")?;
+        let home = home_dir().context("could not determine home directory")?;
         let cfg = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         Ok((self.spec().rc_path)(&home, &cfg))
     }

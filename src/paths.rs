@@ -24,7 +24,7 @@ impl Paths {
             .or_else(|| dirs::data_local_dir().map(|d| d.join("nshvm")))
             .ok_or_else(|| anyhow!("could not determine data directory"))?;
         let config_dir = env_dir("NSHVM_CONFIG_DIR")
-            .or_else(|| dirs::home_dir().map(|h| h.join(".config/nshvm")))
+            .or_else(|| home_dir().map(|h| h.join(".config/nshvm")))
             .ok_or_else(|| anyhow!("could not determine config directory"))?;
         Ok(Self {
             data_dir,
@@ -108,6 +108,19 @@ impl Paths {
 
 pub fn env_dir(k: &str) -> Option<PathBuf> {
     env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env_dir("USERPROFILE")
+            .or_else(|| env_dir("HOME"))
+            .or_else(dirs::home_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir()
+    }
 }
 
 pub fn same_target(link: &Path, target: &Path) -> bool {

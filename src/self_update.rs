@@ -82,6 +82,12 @@ pub fn run(
         });
     }
 
+    if target_exe.is_dir() {
+        anyhow::bail!(
+            "target executable path is a directory: {}",
+            target_exe.display()
+        );
+    }
     let asset = asset_name_for(os, arch)?;
     let parent = target_exe
         .parent()
