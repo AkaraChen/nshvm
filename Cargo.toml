@@ -17,6 +17,12 @@ sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
 toml = "0.8"
-ureq = "2"
+ureq = { version = "2", features = ["socks-proxy"] }
 url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"

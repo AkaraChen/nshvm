@@ -10,6 +10,9 @@ use anyhow::{anyhow, Context};
 use url::Url;
 
 use crate::config::Config;
+use crate::sysproxy::{
+    detect_system_proxy, matches_bypass_entry, normalize_proxy_url, SystemProxyConfig,
+};
 use crate::Result;
 
 const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
@@ -26,6 +29,8 @@ pub struct NetworkConfig {
     pub env_https_proxy: Option<String>,
     pub env_all_proxy: Option<String>,
     pub env_no_proxy: Option<String>,
+    pub no_system_proxy: bool,
+    pub system_proxy: Option<SystemProxyConfig>,
 }
 
 impl fmt::Debug for NetworkConfig {
@@ -34,6 +39,8 @@ impl fmt::Debug for NetworkConfig {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("proxy", &self.proxy)
             .field("no_gh_auth", &self.no_gh_auth)
+            .field("no_system_proxy", &self.no_system_proxy)
+            .field("system_proxy", &self.system_proxy)
             .finish_non_exhaustive()
     }
 }
@@ -44,15 +51,20 @@ impl NetworkConfig {
         cli_proxy: Option<&str>,
         cfg: &Config,
     ) -> Self {
+        let proxy = non_empty(cli_proxy).or_else(|| non_empty(cfg.proxy.as_deref()));
+        let no_system_proxy = env_flag("NSHVM_NO_SYSTEM_PROXY");
+        let system_proxy = if proxy.is_none() && !no_system_proxy {
+            detect_system_proxy()
+        } else {
+            None
+        };
         Self {
             token: non_empty(cli_token)
                 .or_else(|| env_non_empty("GITHUB_TOKEN"))
                 .or_else(|| env_non_empty("GH_TOKEN"))
                 .or_else(|| non_empty(cfg.token.as_deref())),
-            proxy: non_empty(cli_proxy).or_else(|| non_empty(cfg.proxy.as_deref())),
-            no_gh_auth: env_non_empty("NSHVM_NO_GH_AUTH").is_some_and(|v| {
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            }),
+            proxy,
+            no_gh_auth: env_flag("NSHVM_NO_GH_AUTH"),
             gh_bin: env_non_empty("NSHVM_GH_BIN"),
             gh_timeout: env_non_empty("NSHVM_GH_TIMEOUT_MS")
                 .and_then(|v| v.parse().ok())
@@ -61,6 +73,8 @@ impl NetworkConfig {
             env_https_proxy: env_non_empty("HTTPS_PROXY").or_else(|| env_non_empty("https_proxy")),
             env_all_proxy: env_non_empty("ALL_PROXY").or_else(|| env_non_empty("all_proxy")),
             env_no_proxy: env_non_empty("NO_PROXY").or_else(|| env_non_empty("no_proxy")),
+            no_system_proxy,
+            system_proxy,
         }
     }
 
@@ -84,12 +98,21 @@ impl NetworkConfig {
         {
             return None;
         }
-        match parsed.scheme() {
+        let env_proxy = match parsed.scheme() {
             "https" => self.env_https_proxy.as_deref(),
             "http" => self.env_http_proxy.as_deref(),
             _ => None,
         }
-        .or(self.env_all_proxy.as_deref())
+        .or(self.env_all_proxy.as_deref());
+        if env_proxy.is_some() {
+            return env_proxy;
+        }
+        if !self.no_system_proxy {
+            if let Some(ref sys) = self.system_proxy {
+                return sys.proxy_for(parsed.scheme(), &host, port);
+            }
+        }
+        None
     }
 }
 
@@ -142,7 +165,8 @@ impl HttpClient {
     fn send(&self, url: &str, accept: Option<&str>) -> Result<ureq::Response> {
         let mut builder = ureq::AgentBuilder::new();
         if let Some(proxy_url) = self.config.proxy_for_url(url) {
-            let proxy = ureq::Proxy::new(proxy_url)
+            let normalized = normalize_proxy_url(proxy_url);
+            let proxy = ureq::Proxy::new(&normalized)
                 .with_context(|| format!("invalid proxy URL '{proxy_url}'"))?;
             builder = builder.proxy(proxy);
         }
@@ -286,29 +310,13 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().and_then(|v| non_empty(Some(&v)))
 }
 
+fn env_flag(key: &str) -> bool {
+    env_non_empty(key)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
 fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
-    no_proxy.split(',').any(|raw| {
-        let entry = raw.trim().to_ascii_lowercase();
-        if entry == "*" {
-            return true;
-        }
-        let (pat_host, pat_port) =
-            if let Some((h, tail)) = entry.strip_prefix('[').and_then(|s| s.split_once(']')) {
-                (
-                    h,
-                    tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-                )
-            } else if let Some((h, p)) = entry
-                .rsplit_once(':')
-                .filter(|(_, p)| p.parse::<u16>().is_ok())
-            {
-                (h, p.parse().ok())
-            } else {
-                (entry.as_str(), None)
-            };
-        let pat = pat_host.trim_start_matches('.');
-        !pat.is_empty()
-            && pat_port.is_none_or(|p| p == port)
-            && (host == pat || host.ends_with(&format!(".{pat}")))
-    })
+    no_proxy
+        .split(',')
+        .any(|raw| matches_bypass_entry(raw, host, port))
 }

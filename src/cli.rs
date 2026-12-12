@@ -22,7 +22,7 @@ pub struct Cli {
     /// GitHub token for API and download requests
     #[arg(long, global = true)]
     pub token: Option<String>,
-    /// Proxy URL for HTTP/HTTPS requests
+    /// Proxy URL for HTTP/HTTPS/SOCKS5 requests
     #[arg(long, global = true)]
     pub proxy: Option<String>,
     #[command(subcommand)]

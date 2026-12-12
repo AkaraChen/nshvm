@@ -26,7 +26,7 @@ Inspired by [`fnm`](https://github.com/Schniz/fnm) — a single cross-platform s
 - **Major Shells & Auto-Switch on `cd`** — Native support for **Bash**, **Zsh**, **Fish**, and **PowerShell** with per-shell `multishell` symlinks for session isolation; enable automatic version switching on directory change with one command (`nshvm init --use-on-cd`).
 - **Strict SHA-256 Verification** — Both `nsh` installations and `nshvm self-update` verify the release `.sha256` checksum and abort immediately while cleaning up temporary files on any mismatch.
 - **Smart GitHub Token & Rate-Limit Fallback** — Supports `--token`, `GITHUB_TOKEN` / `GH_TOKEN`, and `config.toml`; when an anonymous request hits GitHub API rate limits (HTTP 403/429), `nshvm` automatically fetches a token via `gh auth token` and retries seamlessly.
-- **Full Proxy Support** — Supports `--proxy`, `config.toml`, and standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables.
+- **Full Proxy & System Proxy Support** — Supports `--proxy`, `config.toml`, standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables, and automatic OS System Proxy detection (macOS SystemConfiguration, Windows Internet Settings, Linux GNOME/KDE desktop proxy) for both HTTP/HTTPS and SOCKS5 proxies.
 - **Built-In Self-Update** — Check for updates or switch `nshvm` itself to a specific version via `nshvm self-update` with atomic binary replacement.
 
 ---
@@ -204,7 +204,7 @@ These options can be passed to any subcommand:
 | Option | Description |
 | --- | --- |
 | `--token <TOKEN>` | GitHub Personal Access Token for API requests and asset downloads |
-| `--proxy <PROXY>` | HTTP/HTTPS proxy URL (e.g. `http://127.0.0.1:7890`) |
+| `--proxy <PROXY>` | HTTP/HTTPS/SOCKS5 proxy URL (e.g. `http://127.0.0.1:7890`, `socks5://127.0.0.1:7891`) |
 | `-h, --help` | Print help information |
 | `-V, --version` | Print `nshvm` version |
 
@@ -289,14 +289,14 @@ Default path: `~/.config/nshvm/config.toml` (`%USERPROFILE%\.config\nshvm\config
 # GitHub Personal Access Token (also accepts github_token)
 token = "ghp_xxxxxxxxxxxxxxxxxxxx"
 
-# HTTP / HTTPS proxy URL
+# HTTP / HTTPS / SOCKS5 proxy URL
 proxy = "http://127.0.0.1:7890"
 ```
 
 **Precedence rules:**
 
 - **Token**: `--token` > `GITHUB_TOKEN` > `GH_TOKEN` > `config.toml` (`token` / `github_token`) > automatic `gh auth token` fallback on rate limit
-- **Proxy**: `--proxy` > `config.toml` (`proxy`) > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (lowercase supported; respects `NO_PROXY` / `no_proxy`)
+- **Proxy**: `--proxy` > `config.toml` (`proxy`) > `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (lowercase supported) > **OS System Proxy** (macOS SystemConfiguration, Windows `Internet Settings` registry, Linux GNOME `gsettings` / KDE `kioslaverc`). Both environment and OS system proxies support HTTP/HTTPS and SOCKS5 (`socks5://` / `socks5h://`) and respect `NO_PROXY` as well as OS bypass lists (`ExceptionsList`, `ProxyOverride`, `ignore-hosts`). Set `NSHVM_NO_SYSTEM_PROXY=1` to disable OS system proxy detection.
 
 ### Environment Variables
 
@@ -310,7 +310,8 @@ proxy = "http://127.0.0.1:7890"
 | `NSHVM_NO_GH_AUTH` | `false` | Set to `1` / `true` / `yes` / `on` to disable `gh auth token` fallback on rate limit |
 | `NSHVM_GH_BIN` | `gh` | Custom path to the `gh` CLI executable |
 | `NSHVM_GH_TIMEOUT_MS` | `3000` | Timeout (in milliseconds) when invoking `gh auth token` |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | Standard network proxy environment variables (lowercase also supported) |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | Standard network proxy environment variables (HTTP/HTTPS/SOCKS5; lowercase also supported) |
+| `NSHVM_NO_SYSTEM_PROXY` | `false` | Set to `1` / `true` / `yes` / `on` to disable automatic OS System Proxy detection |
 | `NSHVM_RELEASES_BASE` | `longbridge/nsh` GitHub Releases | Custom `nsh` release source (HTTP/HTTPS mirror URL or local directory path) |
 | `NSHVM_SELF_UPDATE_BASE` | `AkaraChen/nshvm` GitHub Releases | Custom release source for `nshvm self-update` |
 | `NSHVM_SELF_UPDATE_TARGET` | Current `nshvm` executable path | Overrides the target binary path replaced by `self-update` |
