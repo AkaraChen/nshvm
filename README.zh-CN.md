@@ -26,7 +26,7 @@
 - **全主流 Shell 与 `cd` 自动切换** — 原生支持 **Bash**、**Zsh**、**Fish**、**PowerShell**，通过 per-shell `multishell` 符号链接实现会话隔离；一行 `nshvm init --use-on-cd` 即可启用进入目录自动切换版本。若 `.nsh_version` 指向未安装版本或需联网解析的规范（`latest`/`lts`/本地无匹配 range），`cd` hook 仅输出 `warning` 提示而绝不阻塞 `cd` 自动下载。
 - **强制 SHA-256 校验** — 安装 `nsh` 与 `nshvm self-update` 均强制比对发布包对应的 `.sha256` 校验和，不匹配立即中止并清理临时文件。
 - **智能 GitHub Token 与 Rate Limit 回退** — 支持 `--token`、`GITHUB_TOKEN` / `GH_TOKEN` 与 `config.toml`；匿名请求触发 GitHub API 限流（HTTP 403/429）时，自动调用 `gh auth token` 获取凭据并无感重试。
-- **完整代理与系统代理支持** — 支持 `--proxy`、`config.toml`、标准 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量，并自动读取操作系统 System Proxy（macOS SystemConfiguration、Windows Internet Settings、Linux 环境代理），同时支持 HTTP/HTTPS 与 SOCKS5 代理。
+- **平台原生 HTTP 栈与完整代理支持** — 基于平台原生 HTTP 栈（macOS `NSURLSession`、Windows `WinHTTP`、Linux `libcurl`）保持极致轻量的二进制体积；支持 `--proxy`、`config.toml`、标准 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量，以及自动读取操作系统 System Proxy（HTTP/HTTPS 代理）。
 - **内置自更新** — 通过 `nshvm self-update` 检查更新或一键切换至指定版本的 `nshvm`，支持原子替换。
 
 ---
@@ -206,7 +206,7 @@ nshvm current
 | 选项 | 说明 |
 | --- | --- |
 | `--token <TOKEN>` | 指定 GitHub Personal Access Token（用于 API 查询与资产下载） |
-| `--proxy <PROXY>` | 指定 HTTP/HTTPS/SOCKS5 代理 URL（例如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:7891`） |
+| `--proxy <PROXY>` | 指定 HTTP/HTTPS 代理 URL（例如 `http://127.0.0.1:7890`） |
 | `-h, --help` | 查看帮助信息 |
 | `-V, --version` | 查看 `nshvm` 版本号 |
 
@@ -291,14 +291,14 @@ nshvm unalias prod
 # GitHub Personal Access Token（也支持写作 github_token）
 token = "ghp_xxxxxxxxxxxxxxxxxxxx"
 
-# HTTP / HTTPS / SOCKS5 代理地址
+# HTTP / HTTPS 代理地址
 proxy = "http://127.0.0.1:7890"
 ```
 
 **优先级规则：**
 
 - **Token**：`--token` > `GITHUB_TOKEN` > `GH_TOKEN` > `config.toml`（`token` / `github_token`）> 触发限流时自动调用 `gh auth token` 回退重试
-- **Proxy**：`--proxy` > `config.toml`（`proxy`）> `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（兼容小写）> **操作系统 System Proxy**（基于 `reqwest` 的 `system-proxy`：macOS SystemConfiguration、Windows `Internet Settings` 注册表、Linux 环境代理）。环境变量与系统代理均支持 HTTP/HTTPS 与 SOCKS5（`socks5://` / `socks5h://`），并严格遵循 `NO_PROXY` 及系统 bypass 列表；可通过设置 `NSHVM_NO_SYSTEM_PROXY=1` 显式关闭系统代理探测。
+- **Proxy**：`--proxy` > `config.toml`（`proxy`）> `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（兼容小写）> **操作系统 System Proxy**（基于 [`nyquest`](https://github.com/bdbai/nyquest) 平台原生 HTTP 栈：macOS `NSURLSession` / SystemConfiguration、Windows `WinHTTP` / Internet Settings、Linux `libcurl`）。支持 HTTP/HTTPS 代理并严格遵循 `NO_PROXY`（含 CIDR 网段）及系统 bypass 列表；可通过设置 `NSHVM_NO_SYSTEM_PROXY=1` 显式关闭系统代理探测。
 
 ### 环境变量清单
 
@@ -312,7 +312,7 @@ proxy = "http://127.0.0.1:7890"
 | `NSHVM_NO_GH_AUTH` | `false` | 设为 `1` / `true` / `yes` / `on` 时禁用限流后的 `gh auth token` 自动回退 |
 | `NSHVM_GH_BIN` | `gh` | 自定义 `gh` CLI 可执行文件路径 |
 | `NSHVM_GH_TIMEOUT_MS` | `3000` | 调用 `gh auth token` 的超时时间（毫秒） |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | 标准网络代理环境变量（支持 HTTP/HTTPS/SOCKS5，同时支持小写形式） |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | — | 标准网络代理环境变量（支持 HTTP/HTTPS，同时支持小写形式） |
 | `NSHVM_NO_SYSTEM_PROXY` | `false` | 设为 `1` / `true` / `yes` / `on` 时禁用自动读取操作系统 System Proxy |
 | `NSHVM_RELEASES_BASE` | `longbridge/nsh` GitHub Releases | 自定义 `nsh` 发布源（HTTP/HTTPS 镜像 URL 或本地目录路径） |
 | `NSHVM_SELF_UPDATE_BASE` | `AkaraChen/nshvm` GitHub Releases | 自定义 `nshvm self-update` 发布源 |

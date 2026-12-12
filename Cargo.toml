@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 flate2 = "1"
 indicatif = "0.18"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "socks", "system-proxy"] }
+nyquest = { version = "0.5", default-features = false, features = ["blocking", "blocking-stream"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,6 +19,15 @@ tar = "0.4"
 tempfile = "3"
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+nyquest-backend-nsurlsession = { version = "0.5", default-features = false, features = ["blocking", "blocking-stream"] }
+
+[target.'cfg(windows)'.dependencies]
+nyquest-backend-winhttp = { version = "0.2", default-features = false, features = ["blocking", "blocking-stream"] }
+
+[target.'cfg(not(any(windows, target_vendor = "apple")))'.dependencies]
+nyquest-backend-curl = { version = "0.5", default-features = false, features = ["ssl", "blocking", "blocking-stream"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,20 +1,37 @@
 use std::env;
 use std::fmt;
 use std::io::Read;
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
-use reqwest::blocking::{Client, Response};
-use reqwest::{NoProxy, Proxy};
+use nyquest::blocking::{Request, Response};
+use nyquest::client::CustomProxy;
+use nyquest::{BlockingClient, ClientBuilder};
 
 use crate::config::Config;
 use crate::Result;
 
 const UA: &str = concat!("nshvm/", env!("CARGO_PKG_VERSION"));
 const DEFAULT_GH_TIMEOUT: Duration = Duration::from_secs(3);
+
+static BACKEND_INIT: Once = Once::new();
+
+fn ensure_backend_registered() {
+    BACKEND_INIT.call_once(|| {
+        #[cfg(target_vendor = "apple")]
+        nyquest_backend_nsurlsession::register();
+
+        #[cfg(windows)]
+        nyquest_backend_winhttp::register();
+
+        #[cfg(not(any(windows, target_vendor = "apple")))]
+        nyquest_backend_curl::register();
+    });
+}
 
 #[derive(Clone, Default)]
 pub struct NetworkConfig {
@@ -88,6 +105,13 @@ impl fmt::Debug for HttpClient {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedProxy {
+    Custom(String),
+    None,
+    SystemDefault,
+}
+
 impl HttpClient {
     pub fn new(config: NetworkConfig) -> Self {
         Self {
@@ -106,56 +130,83 @@ impl HttpClient {
         let resp = self.send(url, None)?;
         let content_length = resp.content_length();
         Ok(HttpBody {
-            reader: Box::new(resp),
+            reader: Box::new(resp.into_read()),
             content_length,
         })
     }
 
-    /// Build a `reqwest::blocking::Client` respecting the 4-tier proxy precedence:
+    /// Resolve proxy configuration for `url` respecting the 4-tier precedence:
     /// `--proxy` > `config.toml` (`proxy`) > env (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` + `NO_PROXY`)
-    /// > OS System Proxy (via `reqwest`'s `system-proxy` / `hyper-util` `client-proxy-system`).
-    fn build_client(&self) -> Result<Client> {
-        let mut builder = Client::builder().user_agent(UA);
-
+    /// > OS System Proxy (macOS NSURLSession, Windows WinHTTP, Linux libcurl).
+    fn resolve_proxy_for_url(&self, url: &str) -> Result<ResolvedProxy> {
         if let Some(ref explicit) = self.config.proxy {
-            let proxy =
-                Proxy::all(explicit).with_context(|| format!("invalid proxy URL '{explicit}'"))?;
-            builder = builder.no_proxy().proxy(proxy);
-        } else if self.config.no_system_proxy {
-            builder = builder.no_proxy();
-            let no_proxy = self
-                .config
-                .env_no_proxy
-                .as_deref()
-                .and_then(NoProxy::from_string);
-            if let Some(ref p) = self.config.env_https_proxy {
-                let proxy = Proxy::https(p)
-                    .with_context(|| format!("invalid proxy URL '{p}'"))?
-                    .no_proxy(no_proxy.clone());
-                builder = builder.proxy(proxy);
-            }
-            if let Some(ref p) = self.config.env_http_proxy {
-                let proxy = Proxy::http(p)
-                    .with_context(|| format!("invalid proxy URL '{p}'"))?
-                    .no_proxy(no_proxy.clone());
-                builder = builder.proxy(proxy);
-            }
-            if let Some(ref p) = self.config.env_all_proxy {
-                let proxy = Proxy::all(p)
-                    .with_context(|| format!("invalid proxy URL '{p}'"))?
-                    .no_proxy(no_proxy);
-                builder = builder.proxy(proxy);
-            }
+            validate_proxy_url(explicit)?;
+            return Ok(ResolvedProxy::Custom(explicit.clone()));
         }
-        // Otherwise reqwest's default `system-proxy` feature automatically checks
-        // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY first, then falls back to OS System Proxy
-        // (macOS SystemConfiguration, Windows Internet Settings registry, Linux env).
 
-        builder.build().context("failed to build HTTP client")
+        let is_https = url
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https:"));
+        let env_proxy = if is_https {
+            self.config
+                .env_https_proxy
+                .as_deref()
+                .or(self.config.env_all_proxy.as_deref())
+        } else {
+            self.config
+                .env_http_proxy
+                .as_deref()
+                .or(self.config.env_all_proxy.as_deref())
+        };
+
+        if let Some(p) = env_proxy {
+            if let Some(ref no_proxy) = self.config.env_no_proxy {
+                if matches_no_proxy(url, no_proxy) {
+                    return Ok(ResolvedProxy::None);
+                }
+            }
+            validate_proxy_url(p)?;
+            return Ok(ResolvedProxy::Custom(p.to_string()));
+        }
+
+        if self.config.no_system_proxy {
+            Ok(ResolvedProxy::None)
+        } else {
+            Ok(ResolvedProxy::SystemDefault)
+        }
+    }
+
+    fn build_client(&self, url: &str) -> Result<BlockingClient> {
+        ensure_backend_registered();
+
+        let mut builder = ClientBuilder::default()
+            .user_agent(UA)
+            .no_caching()
+            .no_cookies();
+
+        match self.resolve_proxy_for_url(url)? {
+            ResolvedProxy::Custom(proxy_url) => {
+                let custom = CustomProxy::http(proxy_url.clone()).with_https(proxy_url);
+                // On libcurl, an unset proxy_bypass lets libcurl fall back to the process
+                // NO_PROXY environment variable. We already evaluated NO_PROXY above (and
+                // explicit --proxy / config.toml must override NO_PROXY=*), so clear it.
+                #[cfg(not(any(windows, target_vendor = "apple")))]
+                let custom = custom.with_bypass("");
+                builder = builder.custom_proxy(custom);
+            }
+            ResolvedProxy::None => {
+                builder = builder.no_proxy();
+            }
+            ResolvedProxy::SystemDefault => {}
+        }
+
+        builder
+            .build_blocking()
+            .context("failed to build HTTP client")
     }
 
     fn send(&self, url: &str, accept: Option<&str>) -> Result<Response> {
-        let client = self.build_client()?;
+        let client = self.build_client(url)?;
 
         let cached_gh = self.gh_token.lock().ok().and_then(|g| g.clone().flatten());
         let initial_token = self.config.token.clone().or(cached_gh);
@@ -190,39 +241,39 @@ impl HttpClient {
 }
 
 fn send_once(
-    client: &Client,
+    client: &BlockingClient,
     url: &str,
     accept: Option<&str>,
     token: Option<&str>,
 ) -> std::result::Result<Response, (bool, anyhow::Error)> {
-    let mut req = client.get(url);
+    let mut req = Request::get(url.to_string());
     if let Some(a) = accept {
-        req = req.header("Accept", a);
+        req = req.with_header("Accept", a.to_string());
     }
     if let Some(t) = token {
-        req = req.bearer_auth(t);
+        req = req.with_header("Authorization", format!("Bearer {t}"));
     }
-    let resp = req.send().map_err(|e| (false, anyhow!("{url}: {e}")))?;
-    if resp.status().is_success() {
+    let resp = client
+        .request(req)
+        .map_err(|e| (false, anyhow!("{url}: {e}")))?;
+    if resp.status().is_successful() {
         return Ok(resp);
     }
     Err(classify_status(url, resp))
 }
 
 fn classify_status(url: &str, resp: Response) -> (bool, anyhow::Error) {
-    let status = resp.status().as_u16();
+    let status = resp.status().code();
     let remaining = resp
-        .headers()
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .map(str::to_string);
+        .get_header("x-ratelimit-remaining")
+        .ok()
+        .and_then(|vals| vals.into_iter().next())
+        .map(|s| s.trim().to_string());
     let reset = resp
-        .headers()
-        .get("x-ratelimit-reset")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .map(str::to_string);
+        .get_header("x-ratelimit-reset")
+        .ok()
+        .and_then(|vals| vals.into_iter().next())
+        .map(|s| s.trim().to_string());
     let body = resp.text().unwrap_or_default();
     if matches!(status, 403 | 429)
         && (remaining.as_deref() == Some("0")
@@ -231,6 +282,159 @@ fn classify_status(url: &str, resp: Response) -> (bool, anyhow::Error) {
         (true, format_rate_limit_error(url, status, reset.as_deref()))
     } else {
         (false, anyhow!("{url}: status code {status}"))
+    }
+}
+
+/// Validate that a proxy URL uses a supported HTTP/HTTPS scheme and has a valid host (and optional port).
+pub fn validate_proxy_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        anyhow::bail!("invalid proxy URL '{raw}': missing scheme (expected http:// or https://)");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        anyhow::bail!(
+            "invalid proxy URL '{raw}': unsupported scheme '{scheme}' (only http:// and https:// proxies are supported)"
+        );
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        anyhow::bail!("invalid proxy URL '{raw}': missing host");
+    }
+    let (host, port_opt) = split_host_port(host_port)
+        .ok_or_else(|| anyhow!("invalid proxy URL '{raw}': malformed host or port"))?;
+    if host.is_empty() {
+        anyhow::bail!("invalid proxy URL '{raw}': empty host");
+    }
+    if let Some(port_str) = port_opt {
+        port_str
+            .parse::<u16>()
+            .with_context(|| format!("invalid proxy URL '{raw}': invalid port '{port_str}'"))?;
+    }
+    Ok(())
+}
+
+fn split_host_port(host_port: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            Some((host, None))
+        } else {
+            let port = after.strip_prefix(':')?;
+            Some((host, Some(port)))
+        }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 address without brackets
+            Some((host_port, None))
+        } else {
+            Some((host, Some(port)))
+        }
+    } else {
+        Some((host_port, None))
+    }
+}
+
+fn extract_url_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port_opt) = split_host_port(host_port)?;
+    let port = match port_opt {
+        Some(p) => p.parse::<u16>().ok()?,
+        None => default_port,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Evaluate whether `target_url` should bypass proxies according to a `NO_PROXY` list.
+/// Supports `*`, exact host, domain suffix (`.example.com` or `example.com`), optional `:port`,
+/// IPv4/IPv6 addresses, and CIDR ranges (e.g. `127.0.0.0/8`).
+pub fn matches_no_proxy(target_url: &str, no_proxy: &str) -> bool {
+    let Some((target_host, target_port)) = extract_url_host_port(target_url) else {
+        return false;
+    };
+    let target_ip = target_host.parse::<IpAddr>().ok();
+
+    for raw_rule in no_proxy.split([',', ';']) {
+        let rule = raw_rule.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+
+        // CIDR rule (e.g. 127.0.0.0/8 or ::1/128)
+        if let Some((net_str, prefix_str)) = rule.split_once('/') {
+            if let (Some(ip), Ok(net_ip), Ok(prefix)) = (
+                target_ip,
+                net_str.trim().parse::<IpAddr>(),
+                prefix_str.trim().parse::<u8>(),
+            ) {
+                if ip_in_cidr(ip, net_ip, prefix) {
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        let Some((rule_host_raw, rule_port_opt)) = split_host_port(rule) else {
+            continue;
+        };
+        if let Some(p_str) = rule_port_opt {
+            if p_str.parse::<u16>().ok() != Some(target_port) {
+                continue;
+            }
+        }
+        let rule_host = rule_host_raw.to_ascii_lowercase();
+        let trimmed_rule = rule_host.trim_start_matches('.');
+        if trimmed_rule.is_empty() {
+            continue;
+        }
+        if target_host == trimmed_rule {
+            return true;
+        }
+        // Domain suffix match (only for non-IP hostnames)
+        if target_ip.is_none()
+            && target_host.len() > trimmed_rule.len()
+            && target_host.ends_with(trimmed_rule)
+            && target_host.as_bytes()[target_host.len() - trimmed_rule.len() - 1] == b'.'
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
     }
 }
 

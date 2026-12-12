@@ -3,11 +3,11 @@
 use std::env;
 use std::env::consts::{ARCH, OS};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -384,125 +384,4 @@ impl Drop for MockProxy {
     fn drop(&mut self) {
         shutdown_addr(&self.addr, self.handle.take());
     }
-}
-
-pub struct MockSocks5Proxy {
-    pub addr: String,
-    pub count: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl MockSocks5Proxy {
-    pub fn spawn() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let count = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (c, s) = (Arc::clone(&count), Arc::clone(&stop));
-        let handle = thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                if s.load(Ordering::SeqCst) {
-                    break;
-                }
-                let c = Arc::clone(&c);
-                thread::spawn(move || {
-                    let _ = handle_socks5_client(client, &c);
-                });
-            }
-        });
-        Self {
-            addr,
-            count,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    pub fn url(&self) -> String {
-        format!("socks5://{}", self.addr)
-    }
-
-    pub fn socks5h_url(&self) -> String {
-        format!("socks5h://{}", self.addr)
-    }
-
-    pub fn hits(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for MockSocks5Proxy {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(&self.addr);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn handle_socks5_client(mut client: TcpStream, count: &AtomicUsize) -> io::Result<()> {
-    // 1. Greeting: [VER=5, NMETHODS, METHODS...]
-    let mut hdr = [0u8; 2];
-    client.read_exact(&mut hdr)?;
-    if hdr[0] != 5 {
-        return Ok(());
-    }
-    let mut methods = vec![0u8; hdr[1] as usize];
-    client.read_exact(&mut methods)?;
-    // Reply: no authentication required (0x00)
-    client.write_all(&[5, 0])?;
-
-    // 2. Request: [VER=5, CMD=1(CONNECT), RSV=0, ATYP, DST.ADDR, DST.PORT]
-    let mut req = [0u8; 4];
-    client.read_exact(&mut req)?;
-    if req[0] != 5 || req[1] != 1 {
-        return Ok(());
-    }
-    let target = match req[3] {
-        1 => {
-            let mut ip = [0u8; 4];
-            client.read_exact(&mut ip)?;
-            let mut port = [0u8; 2];
-            client.read_exact(&mut port)?;
-            SocketAddr::from((Ipv4Addr::from(ip), u16::from_be_bytes(port))).to_string()
-        }
-        3 => {
-            let mut len = [0u8; 1];
-            client.read_exact(&mut len)?;
-            let mut host = vec![0u8; len[0] as usize];
-            client.read_exact(&mut host)?;
-            let mut port = [0u8; 2];
-            client.read_exact(&mut port)?;
-            format!(
-                "{}:{}",
-                String::from_utf8_lossy(&host),
-                u16::from_be_bytes(port)
-            )
-        }
-        4 => {
-            let mut ip = [0u8; 16];
-            client.read_exact(&mut ip)?;
-            let mut port = [0u8; 2];
-            client.read_exact(&mut port)?;
-            SocketAddr::from((Ipv6Addr::from(ip), u16::from_be_bytes(port))).to_string()
-        }
-        _ => return Ok(()),
-    };
-
-    let mut upstream = TcpStream::connect(&target)?;
-    count.fetch_add(1, Ordering::SeqCst);
-    // Reply: succeeded, BND.ADDR = 0.0.0.0:0
-    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
-
-    let (mut cr, mut uw) = (client.try_clone()?, upstream.try_clone()?);
-    let t1 = thread::spawn(move || {
-        let _ = io::copy(&mut cr, &mut uw);
-        let _ = uw.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = io::copy(&mut upstream, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
-    let _ = t1.join();
-    Ok(())
 }
