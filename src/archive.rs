@@ -1,12 +1,12 @@
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context};
 use flate2::read::GzDecoder;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use sha2::{Digest, Sha256};
-use tar::Archive;
+use tar::{Archive, EntryType};
 use tempfile::{Builder, TempDir};
 use zip::ZipArchive;
 
@@ -50,6 +50,7 @@ pub fn asset_name_for_prefix(prefix: &str, os: &str, arch: &str) -> Result<Strin
 
 pub fn parse_sha256(text: &str) -> Result<String> {
     let h = text
+        .trim_start_matches('\u{FEFF}')
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -109,14 +110,9 @@ pub fn fetch_and_unpack(
     fs::create_dir_all(&stage).context("stage")?;
     let f = File::open(&archive).context("open archive")?;
     if asset.ends_with(".tar.gz") {
-        Archive::new(GzDecoder::new(f))
-            .unpack(&stage)
-            .context("unpack tar.gz")?;
+        unpack_tar_gz(f, &stage).context("unpack tar.gz")?;
     } else if asset.ends_with(".zip") {
-        ZipArchive::new(f)
-            .context("open zip")?
-            .extract(&stage)
-            .context("extract zip")?;
+        unpack_zip(f, &stage).context("extract zip")?;
     } else {
         bail!("unsupported archive format: {asset}");
     }
@@ -179,5 +175,145 @@ pub fn ensure_executable(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 pub fn ensure_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn sanitize_archive_rel_path(path: &Path) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains('\\') || s.contains(':') {
+                    bail!("unsafe archive entry path: {}", path.display());
+                }
+                clean.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe archive entry path: {}", path.display());
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("empty archive entry path");
+    }
+    Ok(clean)
+}
+
+fn ensure_no_symlink_ancestors(stage: &Path, rel: &Path) -> Result<()> {
+    let mut cur = stage.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "archive entry traverses symlink component: {}",
+                    rel.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_tar_gz(file: File, stage: &Path) -> Result<()> {
+    let mut archive = Archive::new(GzDecoder::new(file));
+    for entry in archive.entries().context("read tar entries")? {
+        let mut entry = entry.context("read tar entry")?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry.path().context("read tar entry path")?.into_owned();
+        if raw_path.as_os_str() == "." || raw_path.as_os_str() == "./" {
+            continue;
+        }
+        let rel = sanitize_archive_rel_path(&raw_path)?;
+        ensure_no_symlink_ancestors(stage, &rel)?;
+        match entry_type {
+            EntryType::Symlink | EntryType::Link => {
+                bail!(
+                    "archive contains unsupported link entry: {}",
+                    raw_path.display()
+                );
+            }
+            EntryType::Directory => {
+                fs::create_dir_all(stage.join(&rel))
+                    .with_context(|| format!("create dir {}", rel.display()))?;
+            }
+            EntryType::Regular | EntryType::Continuous => {
+                let dest = stage.join(&rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create dir {}", parent.display()))?;
+                }
+                let mut out =
+                    File::create(&dest).with_context(|| format!("create {}", dest.display()))?;
+                io::copy(&mut entry, &mut out)
+                    .with_context(|| format!("write {}", dest.display()))?;
+                #[cfg(unix)]
+                if let Ok(mode) = entry.header().mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = fs::Permissions::from_mode(mode & 0o777);
+                    fs::set_permissions(&dest, perms)
+                        .with_context(|| format!("chmod {}", dest.display()))?;
+                }
+            }
+            EntryType::XHeader
+            | EntryType::XGlobalHeader
+            | EntryType::GNULongName
+            | EntryType::GNULongLink => {}
+            other => {
+                bail!(
+                    "archive contains unsupported entry type {:?}: {}",
+                    other,
+                    raw_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_zip(file: File, stage: &Path) -> Result<()> {
+    let mut zip = ZipArchive::new(file).context("open zip")?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).context("read zip entry")?;
+        let raw_name = entry.name().to_string();
+        if raw_name.starts_with(['/', '\\']) || raw_name.split(['/', '\\']).any(|seg| seg == "..") {
+            bail!("unsafe zip entry path: {raw_name}");
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            bail!("unsafe zip entry path: {raw_name}");
+        };
+        if enclosed.as_os_str().is_empty() {
+            continue;
+        }
+        let rel = sanitize_archive_rel_path(&enclosed)?;
+        ensure_no_symlink_ancestors(stage, &rel)?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            bail!("archive contains unsupported symlink entry: {raw_name}");
+        }
+        let dest = stage.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&dest).with_context(|| format!("create dir {}", dest.display()))?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create dir {}", parent.display()))?;
+        }
+        let mut out = File::create(&dest).with_context(|| format!("create {}", dest.display()))?;
+        io::copy(&mut entry, &mut out).with_context(|| format!("write {}", dest.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(mode & 0o777);
+            fs::set_permissions(&dest, perms)
+                .with_context(|| format!("chmod {}", dest.display()))?;
+        }
+    }
     Ok(())
 }

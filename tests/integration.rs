@@ -433,7 +433,10 @@ fn shell_env_scripts_auto_detect_and_multishell_symlink() {
                 .strip_suffix('\'')
         })
         .unwrap();
-    assert_eq!(fs::read_link(ms).unwrap(), f.data.join("versions/0.9.0"));
+    assert!(nshvm::paths::same_target(
+        Path::new(ms),
+        &f.data.join("versions/0.9.0")
+    ));
 
     assert!(text(
         &f.cmd(&["env"])

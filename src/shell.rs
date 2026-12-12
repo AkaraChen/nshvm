@@ -142,10 +142,19 @@ pub fn render_rc_block(shell: Shell, use_on_cd: bool) -> String {
 }
 
 fn find_rc_block(lines: &[&str]) -> Result<Option<(usize, usize)>> {
-    let pos = |m| lines.iter().position(|l| l.trim_end_matches('\r') == m);
-    match (pos(BLOCK_START), pos(BLOCK_END)) {
-        (Some(s), Some(e)) if s < e => Ok(Some((s, e))),
-        (None, None) => Ok(None),
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim_end_matches('\r') == BLOCK_START).then_some(i))
+        .collect();
+    let ends: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim_end_matches('\r') == BLOCK_END).then_some(i))
+        .collect();
+    match (starts.as_slice(), ends.as_slice()) {
+        ([s], [e]) if s < e => Ok(Some((*s, *e))),
+        ([], []) => Ok(None),
         _ => bail!("found malformed nshvm block markers ({BLOCK_START} / {BLOCK_END}); please fix the rc file manually"),
     }
 }

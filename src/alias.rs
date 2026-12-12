@@ -129,5 +129,6 @@ fn read_trimmed(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let s = fs::read_to_string(path).with_context(|| path.display().to_string())?;
-    Ok((!s.trim().is_empty()).then(|| s.trim().to_string()))
+    let trimmed = s.trim_start_matches('\u{FEFF}').trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
