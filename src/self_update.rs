@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
+use indicatif::MultiProgress;
 
-use crate::archive::{asset_name_for_prefix, ensure_executable, fetch_and_unpack};
+use crate::archive::{asset_name_for_prefix, ensure_executable, fetch_and_unpack, status_log};
 use crate::release::ReleaseBackend;
 use crate::version::Version;
 use crate::Result;
@@ -57,9 +58,35 @@ pub fn run(
     check_only: bool,
     requested_version: Option<&str>,
 ) -> Result<String> {
+    run_with_multi(
+        source,
+        current,
+        target_exe,
+        os,
+        arch,
+        check_only,
+        requested_version,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_multi(
+    source: &dyn ReleaseBackend,
+    current: Version,
+    target_exe: &Path,
+    os: &str,
+    arch: &str,
+    check_only: bool,
+    requested_version: Option<&str>,
+    multi: Option<&MultiProgress>,
+) -> Result<String> {
     let (target, explicit) = match requested_version {
         Some(raw) => (Version::parse(raw)?, true),
-        None => (source.fetch_latest()?, false),
+        None => {
+            status_log(multi, "Checking latest nshvm release...");
+            (source.fetch_latest()?, false)
+        }
     };
     if target == current {
         return Ok(format!("nshvm v{current} is already up to date."));
@@ -98,13 +125,14 @@ pub fn run(
                 target_exe.display()
             )
         })?;
+    let progress_label = format!("v{target}");
     let staged = fetch_and_unpack(
         |file| source.open_asset(&target, file),
-        None,
+        Some(&progress_label),
         &asset,
         parent,
         ".nshvm-update-",
-        None,
+        multi,
     )?;
 
     let bin_name = bin_name_for(os);
@@ -112,6 +140,7 @@ pub fn run(
         .locate_binary(bin_name)
         .ok_or_else(|| anyhow!("archive {asset} missing '{bin_name}' executable"))?;
     ensure_executable(&new_bin)?;
+    status_log(multi, &format!("v{target}: Installing {bin_name}..."));
     replace_executable(&new_bin, target_exe)?;
     Ok(format!(
         "Updated nshvm from v{current} to v{target} ({})",

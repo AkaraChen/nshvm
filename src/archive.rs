@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use flate2::read::GzDecoder;
@@ -11,6 +12,18 @@ use tempfile::{Builder, TempDir};
 use zip::ZipArchive;
 
 use crate::Result;
+
+const SPINNER_TICK: Duration = Duration::from_millis(100);
+
+pub(crate) fn status_log(multi: Option<&MultiProgress>, msg: &str) {
+    if let Some(mp) = multi {
+        if !mp.is_hidden() {
+            let _ = mp.println(msg);
+            return;
+        }
+    }
+    eprintln!("{msg}");
+}
 
 pub struct AssetStream {
     pub reader: Box<dyn Read + Send + Sync>,
@@ -77,6 +90,15 @@ pub fn fetch_and_unpack(
     tmp_prefix: &str,
     multi: Option<&MultiProgress>,
 ) -> Result<StagedArchive> {
+    let fmt_stage = |action: &str| match progress_label {
+        Some(label) => format!("{label}: {action}"),
+        None => action.to_string(),
+    };
+
+    status_log(
+        multi,
+        &fmt_stage(&format!("Fetching checksum ({asset}.sha256)...")),
+    );
     let sha = io::read_to_string(open_asset(&format!("{asset}.sha256"))?.reader)
         .context("read sha256")?;
     let expected = parse_sha256(&sha)?;
@@ -88,6 +110,7 @@ pub fn fetch_and_unpack(
         .context("tempdir")?;
     let archive = tmp.path().join(asset);
 
+    status_log(multi, &fmt_stage(&format!("Downloading {asset}...")));
     let mut stream = open_asset(asset)?;
     let mut out = File::create(&archive).context("create archive")?;
     if let Some(label) = progress_label {
@@ -101,11 +124,16 @@ pub fn fetch_and_unpack(
     out.flush().context("flush")?;
     drop(out);
 
+    status_log(
+        multi,
+        &fmt_stage(&format!("Verifying SHA-256 for {asset}...")),
+    );
     let actual = sha256_file(&archive)?;
     if actual != expected {
         bail!("sha256 mismatch for {asset}: expected {expected}, actual {actual}");
     }
 
+    status_log(multi, &fmt_stage(&format!("Extracting {asset}...")));
     let stage = tmp.path().join("stage");
     fs::create_dir_all(&stage).context("stage")?;
     let f = File::open(&archive).context("open archive")?;
@@ -198,6 +226,9 @@ fn make_progress_bar(
     };
     pb.set_style(style);
     pb.set_prefix(label.to_string());
+    if total.is_none() {
+        pb.enable_steady_tick(SPINNER_TICK);
+    }
     pb
 }
 

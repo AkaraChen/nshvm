@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::archive::{
-    asset_name_for_prefix, ensure_executable, fetch_and_unpack, progress_draw_target, AssetStream,
+    asset_name_for_prefix, ensure_executable, fetch_and_unpack, progress_draw_target, status_log,
+    AssetStream,
 };
 use crate::net::{HttpClient, NetworkConfig};
 use crate::paths::Paths;
@@ -270,6 +271,7 @@ pub fn download_and_install(
         multi,
     )?;
     let dest = paths.version_dir(version);
+    status_log(multi, &format!("v{version}: Installing..."));
     if dest.exists() {
         fs::remove_dir_all(&dest).context("replace")?;
     }

@@ -109,7 +109,7 @@ pub fn execute(
             let shell = shell.map_or_else(Shell::detect_from_env, Ok)?;
             let ms = paths.next_multishell_path()?;
             if let Ok((spec, _)) = resolve_version_spec(env_ver, cwd, &paths.default_file()) {
-                if let Ok((v, _)) = resolve_spec(spec, paths, source, false) {
+                if let Ok((v, _)) = resolve_spec(spec, paths, source, false, false) {
                     if let Some(dir) = paths.installed_bin_dir(&v) {
                         update_symlink(&ms, &dir)?;
                     }
@@ -136,7 +136,7 @@ pub fn execute(
         }
         Command::Current => {
             let (spec, from) = resolve_version_spec(env_ver, cwd, &paths.default_file())?;
-            let (v, aliases) = resolve_spec(spec, paths, source, false)?;
+            let (v, aliases) = resolve_spec(spec, paths, source, false, false)?;
             let mut notes = vec![from.to_string()];
             if !aliases.is_empty() {
                 notes.push(format!("alias: {}", aliases.join(" -> ")));
@@ -151,12 +151,12 @@ pub fn execute(
                 .context("no default version set; run `nshvm default <version>`")?;
             Ok(match VersionSpec::parse(&raw)? {
                 VersionSpec::Exact(v) => format!("v{v}"),
-                other => resolve_spec(other, paths, source, false)
+                other => resolve_spec(other, paths, source, false, false)
                     .map_or(raw.clone(), |(v, _)| format!("v{v} ({raw})")),
             })
         }
         Command::Default { version: Some(raw) } => {
-            let (v, _) = resolve_spec(VersionSpec::parse(&raw)?, paths, source, false)?;
+            let (v, _) = resolve_spec(VersionSpec::parse(&raw)?, paths, source, false, false)?;
             let dir = paths
                 .installed_bin_dir(&v)
                 .ok_or_else(|| not_installed(&v, paths))?;
@@ -213,7 +213,7 @@ fn cmd_install(
     };
     let (mut targets, mut seen) = (Vec::new(), HashSet::new());
     for spec in specs {
-        let (v, _) = resolve_spec(spec, paths, source, true)?;
+        let (v, _) = resolve_spec(spec, paths, source, true, true)?;
         if seen.insert(v.clone()) {
             targets.push(v);
         }
@@ -268,10 +268,11 @@ fn cmd_use(
         Some(raw) => VersionSpec::parse(&raw)?,
         None => resolve_version_spec(env_ver, cwd, &paths.default_file())?.0,
     };
-    let (v, _) = resolve_spec(spec, paths, source, false)?;
+    let (v, _) = resolve_spec(spec, paths, source, false, !silent_if_unchanged)?;
     let (dir, installed_now) = match paths.installed_bin_dir(&v) {
         Some(dir) => (dir, false),
         None => {
+            eprintln!("nsh v{v} is not installed; installing...");
             let dir = download_and_install(
                 &**source,
                 &v,
@@ -373,6 +374,7 @@ fn resolve_spec(
     paths: &Paths,
     source: &ReleaseSource,
     prefer_remote: bool,
+    log_remote: bool,
 ) -> Result<(Version, Vec<String>)> {
     let (spec, aliases) = resolve_alias_chain(paths, spec)?;
     let installed = paths.list_installed()?;
@@ -389,20 +391,35 @@ fn resolve_spec(
         VersionSpec::Exact(v) => v,
         VersionSpec::Range { raw, req } => match highest_matching(&installed, &req) {
             Some(v) => v,
-            None => match source.fetch_matching(&req) {
-                Ok(Some(v)) => v,
-                Ok(None) => bail!(
-                    "no nsh version matching '{raw}' found locally or in remote releases. Installed versions: {}",
-                    fmt_installed(&installed)
-                ),
-                Err(e) => bail!(
-                    "no locally installed nsh version matches '{raw}', and failed to query remote releases: {e:#}. Installed versions: {}",
-                    fmt_installed(&installed)
-                ),
-            },
+            None => {
+                if log_remote {
+                    eprintln!("Searching remote nsh releases matching '{raw}'...");
+                }
+                match source.fetch_matching(&req) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => bail!(
+                        "no nsh version matching '{raw}' found locally or in remote releases. Installed versions: {}",
+                        fmt_installed(&installed)
+                    ),
+                    Err(e) => bail!(
+                        "no locally installed nsh version matches '{raw}', and failed to query remote releases: {e:#}. Installed versions: {}",
+                        fmt_installed(&installed)
+                    ),
+                }
+            }
         },
-        VersionSpec::Latest => fallback("latest", source.fetch_latest())?,
-        VersionSpec::Lts => fallback("lts", source.fetch_lts())?,
+        VersionSpec::Latest => {
+            if log_remote {
+                eprintln!("Resolving latest nsh release...");
+            }
+            fallback("latest", source.fetch_latest())?
+        }
+        VersionSpec::Lts => {
+            if log_remote {
+                eprintln!("Resolving LTS nsh release...");
+            }
+            fallback("lts", source.fetch_lts())?
+        }
         VersionSpec::Alias(_) => unreachable!("alias chain already resolved"),
     };
     Ok((version, aliases))
