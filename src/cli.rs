@@ -38,11 +38,14 @@ pub enum Command {
         #[arg(long)]
         latest: bool,
     },
-    /// Activate an nsh version (auto-installs if missing)
+    /// Activate an nsh version (auto-installs if missing unless --no-install is set)
     Use {
         version: Option<String>,
         #[arg(long)]
         silent_if_unchanged: bool,
+        /// Do not resolve or download versions over the network; print a warning instead
+        #[arg(long)]
+        no_install: bool,
     },
     /// Print shell initialization script
     Env {
@@ -104,7 +107,16 @@ pub fn execute(
         Command::Use {
             version,
             silent_if_unchanged,
-        } => cmd_use(paths, source, cwd, env_ver, version, silent_if_unchanged),
+            no_install,
+        } => cmd_use(
+            paths,
+            source,
+            cwd,
+            env_ver,
+            version,
+            silent_if_unchanged,
+            no_install,
+        ),
         Command::Env { shell, use_on_cd } => {
             let shell = shell.map_or_else(Shell::detect_from_env, Ok)?;
             let ms = paths.next_multishell_path()?;
@@ -263,11 +275,51 @@ fn cmd_use(
     env_ver: Option<&str>,
     version: Option<String>,
     silent_if_unchanged: bool,
+    no_install: bool,
 ) -> Result<String> {
     let spec = match version {
         Some(raw) => VersionSpec::parse(&raw)?,
         None => resolve_version_spec(env_ver, cwd, &paths.default_file())?.0,
     };
+    if no_install {
+        let (resolved, _) = resolve_alias_chain(paths, spec)?;
+        let v = match resolved {
+            VersionSpec::Exact(v) => v,
+            VersionSpec::Range { raw, req } => {
+                let installed = paths.list_installed()?;
+                match highest_matching(&installed, &req) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!(
+                            "warning: no locally installed nsh version matches '{raw}'; run `nshvm install '{raw}'` or `nshvm use` to install it."
+                        );
+                        return Ok(String::new());
+                    }
+                }
+            }
+            VersionSpec::Latest => {
+                eprintln!(
+                    "warning: 'latest' requires network resolution and is skipped with --no-install; run `nshvm install latest` or `nshvm use` to install it."
+                );
+                return Ok(String::new());
+            }
+            VersionSpec::Lts => {
+                eprintln!(
+                    "warning: 'lts' requires network resolution and is skipped with --no-install; run `nshvm install lts` or `nshvm use` to install it."
+                );
+                return Ok(String::new());
+            }
+            VersionSpec::Alias(_) => unreachable!("alias chain already resolved"),
+        };
+        let Some(dir) = paths.installed_bin_dir(&v) else {
+            eprintln!(
+                "warning: nsh v{v} is not installed; run `nshvm install {v}` or `nshvm use` to install it."
+            );
+            return Ok(String::new());
+        };
+        return activate_version(paths, &v, &dir, false, silent_if_unchanged);
+    }
+
     let (v, _) = resolve_spec(spec, paths, source, false, !silent_if_unchanged)?;
     let (dir, installed_now) = match paths.installed_bin_dir(&v) {
         Some(dir) => (dir, false),
@@ -291,18 +343,28 @@ fn cmd_use(
         }
     };
 
+    activate_version(paths, &v, &dir, installed_now, silent_if_unchanged)
+}
+
+fn activate_version(
+    paths: &Paths,
+    v: &Version,
+    dir: &Path,
+    installed_now: bool,
+    silent_if_unchanged: bool,
+) -> Result<String> {
     let mut out = Vec::new();
     if installed_now {
         out.push(format!("Installed nsh v{v} to {}", dir.display()));
     }
     if let Some(ms) = Paths::multishell_path_from_env() {
-        if !installed_now && silent_if_unchanged && same_target(&ms, &dir) {
+        if !installed_now && silent_if_unchanged && same_target(&ms, dir) {
             return Ok(String::new());
         }
-        update_symlink(&ms, &dir)?;
+        update_symlink(&ms, dir)?;
         out.push(format!("Using nsh v{v}"));
     } else {
-        update_symlink(&paths.current_link(), &dir)?;
+        update_symlink(&paths.current_link(), dir)?;
         out.push(format!("Using nsh v{v}\nAdd to PATH: {}", dir.display()));
     }
     Ok(out.join("\n"))

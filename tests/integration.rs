@@ -424,7 +424,11 @@ fn shell_env_scripts_auto_detect_and_multishell_symlink() {
             "{shell}: {plain}"
         );
         let with_cd = f.ok(&["env", "--shell", shell, "--use-on-cd"]);
-        assert!(with_cd.contains(cd_need) && with_cd.contains("nshvm use --silent-if-unchanged"));
+        assert!(
+            with_cd.contains(cd_need)
+                && with_cd.contains("nshvm use --silent-if-unchanged --no-install"),
+            "{shell}: {with_cd}"
+        );
     }
 
     let bash_out = f.ok(&["env", "--shell", "bash"]);
@@ -548,11 +552,19 @@ fn real_bash_and_zsh_cd_hooks_switch_nsh_version() {
         f.ok(&["install", v]);
     }
     f.ok(&["default", "0.8.0"]);
-    let (proj_a, proj_b) = (f.tmp.path().join("proj_a"), f.tmp.path().join("proj_b"));
-    fs::create_dir_all(&proj_a).unwrap();
-    fs::create_dir_all(&proj_b).unwrap();
+    let (proj_a, proj_b, proj_missing, proj_latest) = (
+        f.tmp.path().join("proj_a"),
+        f.tmp.path().join("proj_b"),
+        f.tmp.path().join("proj_missing"),
+        f.tmp.path().join("proj_latest"),
+    );
+    for d in [&proj_a, &proj_b, &proj_missing, &proj_latest] {
+        fs::create_dir_all(d).unwrap();
+    }
     fs::write(proj_a.join(".nsh_version"), "0.9.0\n").unwrap();
     fs::write(proj_b.join(".nsh_version"), "0.8.0\n").unwrap();
+    fs::write(proj_missing.join(".nsh_version"), "0.7.0\n").unwrap();
+    fs::write(proj_latest.join(".nsh_version"), "latest\n").unwrap();
 
     let nshvm_dir = Path::new(env!("CARGO_BIN_EXE_nshvm")).parent().unwrap();
     let test_path = format!(
@@ -566,9 +578,11 @@ fn real_bash_and_zsh_cd_hooks_switch_nsh_version() {
             continue;
         }
         let script = format!(
-            "set -e\neval \"$(nshvm env --shell {sh} --use-on-cd)\"\necho \"INIT:$(nsh)\"\ncd '{}'\necho \"A:$(nsh)\"\nOUT_SAME=\"$(cd .)\"\necho \"SAME:$OUT_SAME\"\ncd '{}'\necho \"B:$(nsh)\"\n",
+            "set -e\neval \"$(nshvm env --shell {sh} --use-on-cd)\"\necho \"INIT:$(nsh)\"\ncd '{}'\necho \"A:$(nsh)\"\nOUT_SAME=\"$(cd .)\"\necho \"SAME:$OUT_SAME\"\ncd '{}'\necho \"B:$(nsh)\"\ncd '{}'\necho \"MISSING:$(nsh)\"\ncd '{}'\necho \"LATEST:$(nsh)\"\n",
             proj_a.display(),
-            proj_b.display()
+            proj_b.display(),
+            proj_missing.display(),
+            proj_latest.display()
         );
         let out = Command::new(sh)
             .args(flags)
@@ -578,22 +592,29 @@ fn real_bash_and_zsh_cd_hooks_switch_nsh_version() {
             .env("PATH", &test_path)
             .env("NSHVM_DATA_DIR", &f.data)
             .env("NSHVM_CONFIG_DIR", &f.config)
+            .env("NSHVM_RELEASES_BASE", "http://127.0.0.1:1")
+            .env("NSHVM_NO_SYSTEM_PROXY", "1")
             .env_remove("NSH_VERSION")
             .env_remove("NSHVM_MULTISHELL_PATH")
             .output()
             .unwrap();
         let stdout = text(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{sh}: {stdout} / {}",
-            text(&out.stderr)
-        );
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{sh}: {stdout} / {stderr}");
         assert!(
             stdout.contains("INIT:nsh 0.8.0")
                 && stdout.contains("A:nsh 0.9.0")
                 && stdout.contains("B:nsh 0.8.0")
+                && stdout.contains("MISSING:nsh 0.8.0")
+                && stdout.contains("LATEST:nsh 0.8.0"),
+            "{sh}: {stdout}"
         );
         assert!(stdout.contains("SAME:\n") || stdout.ends_with("SAME:"));
+        assert!(
+            stderr.contains("warning:") && stderr.contains("0.7.0") && stderr.contains("latest"),
+            "{sh} stderr: {stderr}"
+        );
+        assert!(!f.data.join("versions/0.7.0").exists());
     }
 }
 
@@ -703,4 +724,77 @@ fn lts_latest_ranges_and_use_auto_install_with_offline_fallback() {
         fx.write_releases_json(json);
         assert!(fx.ok(&["install", "lts"]).contains(&format!("v{ver}")));
     }
+}
+
+#[test]
+fn use_no_install_warns_without_network_and_preserves_manual_auto_install() {
+    let f = Fixture::new();
+    for v in ["0.7.0", "0.8.0", "0.9.0"] {
+        f.add_release(v, false, false);
+    }
+    f.write_releases_json(r#"[{"tag_name":"v0.9.0"},{"tag_name":"v0.8.0"},{"tag_name":"v0.7.0"}]"#);
+    f.ok(&["install", "0.8.0", "0.9.0"]);
+    f.ok(&["alias", "missing-alias", "0.7.0"]);
+    f.ok(&["alias", "latest-alias", "latest"]);
+
+    let srv = MockServer::spawn(|_| (500, vec![], b"unexpected network request".to_vec()));
+    let vf = f.work.join(".nsh_version");
+
+    // Local exact and matching semver range succeed with zero network requests
+    fs::write(&vf, "0.8.0\n").unwrap();
+    let ok_exact = f
+        .run_base(&["use", "--no-install"], &srv.url())
+        .output()
+        .unwrap();
+    assert!(ok_exact.status.success());
+    assert!(text(&ok_exact.stdout).contains("Using nsh v0.8.0"));
+    assert!(text(&ok_exact.stderr).is_empty());
+
+    fs::write(&vf, "^0.9\n").unwrap();
+    let ok_range = f
+        .run_base(&["use", "--no-install"], &srv.url())
+        .output()
+        .unwrap();
+    assert!(ok_range.status.success());
+    assert!(text(&ok_range.stdout).contains("Using nsh v0.9.0"));
+    assert!(text(&ok_range.stderr).is_empty());
+
+    // Uninstalled exact, latest, lts, unmatched range, and aliases to them warn on stderr and exit 0
+    for (spec, expected_hint) in [
+        ("0.7.0", "nshvm install 0.7.0"),
+        ("latest", "nshvm install latest"),
+        ("lts", "nshvm install lts"),
+        ("^2.0", "nshvm install '^2.0'"),
+        ("missing-alias", "nshvm install 0.7.0"),
+        ("latest-alias", "nshvm install latest"),
+    ] {
+        fs::write(&vf, format!("{spec}\n")).unwrap();
+        let out = f
+            .run_base(&["use", "--no-install"], &srv.url())
+            .output()
+            .unwrap();
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{spec}: {stderr}");
+        assert!(stdout.is_empty(), "{spec}: unexpected stdout: {stdout}");
+        assert!(
+            stderr.contains("warning:")
+                && stderr.contains(expected_hint)
+                && stderr.contains("nshvm use"),
+            "{spec}: unexpected stderr: {stderr}"
+        );
+    }
+
+    assert!(
+        srv.requests().is_empty(),
+        "expected zero network requests, got: {:?}",
+        srv.requests()
+    );
+    assert!(!f.data.join("versions/0.7.0").exists());
+
+    // Manual `nshvm use` (without --no-install) still auto-installs missing versions
+    fs::write(&vf, "0.7.0\n").unwrap();
+    let auto = f.ok(&["use"]);
+    assert!(auto.contains("Installed nsh v0.7.0") && auto.contains("Using nsh v0.7.0"));
+    assert!(f.data.join("versions/0.7.0").exists());
 }
