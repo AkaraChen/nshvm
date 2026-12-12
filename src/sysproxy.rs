@@ -55,50 +55,80 @@ pub fn detect_system_proxy() -> Option<SystemProxyConfig> {
     (!cfg.is_empty()).then_some(cfg)
 }
 
+fn parse_and_format_proxy_url(
+    default_scheme: Option<&str>,
+    raw: &str,
+    fallback_port: Option<u16>,
+) -> Option<String> {
+    let input = raw.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let candidate = if input.contains("://") {
+        input.to_string()
+    } else {
+        let scheme = default_scheme?;
+        if input.parse::<Ipv6Addr>().is_ok() {
+            format!("{scheme}://[{input}]")
+        } else {
+            format!("{scheme}://{input}")
+        }
+    };
+    let url = Url::parse(&candidate).ok()?;
+    let scheme = match url.scheme() {
+        "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" => url.scheme(),
+        "socks5h" => "socks5",
+        _ => return None,
+    };
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    // Re-parse authority with a non-special scheme so explicit default ports (:80/:443)
+    // are preserved instead of hidden as `None` by `url::Url`.
+    let explicit_port = candidate
+        .split_once("://")
+        .and_then(|(_, rest)| Url::parse(&format!("proxy://{rest}")).ok())
+        .and_then(|u| u.port());
+    let port = explicit_port
+        .or_else(|| url.port())
+        .or_else(|| fallback_port.filter(|&p| p > 0));
+
+    let mut out = format!("{scheme}://");
+    if !url.username().is_empty() || url.password().is_some() {
+        out.push_str(url.username());
+        if let Some(pw) = url.password() {
+            out.push(':');
+            out.push_str(pw);
+        }
+        out.push('@');
+    }
+    out.push_str(host);
+    if let Some(p) = port {
+        out.push(':');
+        out.push_str(&p.to_string());
+    }
+    Some(out)
+}
+
 /// Normalize a proxy URL for `ureq::Proxy::new` via `url::Url`:
 /// - Lowercases the scheme prefix and validates URL syntax
 /// - Maps `socks5h://` to `socks5://` (`ureq` 2.x uses `socks::Socks5Stream`,
 ///   which already performs remote DNS resolution, and rejects the `socks5h` scheme literal)
 pub fn normalize_proxy_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Ok(mut url) = Url::parse(trimmed) else {
-        return trimmed.to_string();
-    };
-    if url.scheme() == "socks5h" {
-        let _ = url.set_scheme("socks5");
-    }
-    url.as_str().trim_end_matches('/').to_string()
+    parse_and_format_proxy_url(None, raw, None).unwrap_or_else(|| raw.trim().to_string())
 }
 
 /// Format an OS-supplied proxy host and optional port into a normalized proxy URL using `url::Url`.
 pub fn format_proxy_url(default_scheme: &str, raw_host: &str, port: Option<u16>) -> Option<String> {
-    let host = raw_host.trim();
-    if host.is_empty() {
-        return None;
-    }
-    let candidate = if host.contains("://") {
-        host.to_string()
-    } else if host.parse::<Ipv6Addr>().is_ok() {
-        format!("{default_scheme}://[{host}]")
-    } else {
-        format!("{default_scheme}://{host}")
-    };
-    let mut url = Url::parse(&candidate).ok()?;
-    if url.scheme() == "socks5h" {
-        let _ = url.set_scheme("socks5");
-    }
-    if let Some(p) = port.filter(|&p| p > 0) {
-        if url.port().is_none() {
-            let _ = url.set_port(Some(p));
-        }
-    }
-    Some(url.as_str().trim_end_matches('/').to_string())
+    parse_and_format_proxy_url(Some(default_scheme), raw_host, port)
 }
 
-/// Match a single `NO_PROXY` or OS bypass entry against a normalized (lowercase, unbracketed) host and port.
-pub fn matches_bypass_entry(raw_entry: &str, host: &str, port: u16) -> bool {
+/// Match a single `NO_PROXY` or OS bypass entry against a host and port.
+pub fn matches_bypass_entry(raw_entry: &str, raw_host: &str, port: u16) -> bool {
     let entry = raw_entry.trim().to_ascii_lowercase();
-    if entry.is_empty() {
+    let host = raw_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if entry.is_empty() || host.is_empty() {
         return false;
     }
     if entry == "*" {
@@ -108,7 +138,7 @@ pub fn matches_bypass_entry(raw_entry: &str, host: &str, port: u16) -> bool {
         return net.contains(&ip);
     }
     if entry.contains('*') {
-        return WildMatch::new(&entry).matches(host);
+        return WildMatch::new(&entry).matches(&host);
     }
 
     let (pat_host, pat_port) = if entry.parse::<IpAddr>().is_ok() {
@@ -485,11 +515,22 @@ mod tests {
             format_proxy_url("http", "http://127.0.0.1", Some(7890)).as_deref(),
             Some("http://127.0.0.1:7890")
         );
+        // Explicit default port (:80) must be preserved, not overwritten by fallback port
+        assert_eq!(
+            format_proxy_url("http", "http://127.0.0.1:80", Some(7890)).as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            format_proxy_url("http", "http://127.0.0.1:7890/some/path", None).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
         assert_eq!(
             format_proxy_url("socks5", "SOCKS5H://127.0.0.1:1080", None).as_deref(),
             Some("socks5://127.0.0.1:1080")
         );
         assert_eq!(format_proxy_url("http", "   ", Some(7890)), None);
+        assert_eq!(format_proxy_url("socks5", "socks5://", Some(1080)), None);
+        assert_eq!(format_proxy_url("http", "ftp://127.0.0.1:21", None), None);
         assert_eq!(
             format_proxy_url("http", "proxy.local", Some(0)).as_deref(),
             Some("http://proxy.local")
@@ -498,6 +539,10 @@ mod tests {
         assert_eq!(
             normalize_proxy_url("  HTTP://127.0.0.1:7890  "),
             "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:80"),
+            "http://127.0.0.1:80"
         );
         assert_eq!(
             normalize_proxy_url("socks5h://user:pass@127.0.0.1:1080"),
@@ -540,10 +585,12 @@ mod tests {
         assert!(matches_bypass_entry("fe80::/10", "fe80::1", 443));
         assert!(!matches_bypass_entry("fe80::/10", "2001:db8::1", 443));
 
-        // Port-scoped entries
-        assert!(matches_bypass_entry("bypass.org:9000", "bypass.org", 9000));
+        // Port-scoped entries (including default HTTP port 80)
+        assert!(matches_bypass_entry("bypass.org:80", "bypass.org", 80));
+        assert!(!matches_bypass_entry("bypass.org:80", "bypass.org", 8080));
+        assert!(matches_bypass_entry("bypass.org:9000", "BYPASS.ORG", 9000));
         assert!(!matches_bypass_entry("bypass.org:9000", "bypass.org", 8080));
-        assert!(matches_bypass_entry("[::1]:9000", "::1", 9000));
+        assert!(matches_bypass_entry("[::1]:9000", "[::1]", 9000));
         assert!(!matches_bypass_entry("[::1]:9000", "::1", 8080));
 
         // Catch-all
