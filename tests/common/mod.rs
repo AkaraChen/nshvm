@@ -54,7 +54,17 @@ impl Fixture {
             .env("NSHVM_DATA_DIR", &self.data)
             .env("NSHVM_CONFIG_DIR", &self.config)
             .env("NSHVM_RELEASES_BASE", &self.releases);
-        for key in ["PATH", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP"] {
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "WINDIR",
+            "ComSpec",
+            "COMSPEC",
+            "PATHEXT",
+        ] {
             if let Some(val) = env::var_os(key) {
                 cmd.env(key, val);
             }
@@ -99,6 +109,13 @@ impl Fixture {
         let path = self.bin_dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    pub fn write_fake_gh_cmd(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.bin_dir.join(format!("{name}.cmd"));
+        fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
         path
     }
 }

@@ -3,7 +3,9 @@ mod common;
 use std::env::consts::{ARCH, OS};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Output;
 use std::sync::Arc;
 
 use common::{text, write_release, Fixture, MockServer};
@@ -211,7 +213,7 @@ fn offline_e2e_install_list_use_current_default_uninstall_and_nested() {
     assert_eq!(f.ok(&["list-remote", "--limit", "2"]), "v0.9.0\nv0.8.0");
     f.ok(&["install", "v0.8.0"]);
     f.ok(&["install", "--latest"]);
-    let nested_bin = f.data.join("versions/0.9.0/bin");
+    let nested_bin = f.data.join("versions").join("0.9.0").join("bin");
     assert!(nested_bin.join(Paths::bin_name()).is_file());
     #[cfg(unix)]
     assert_eq!(
@@ -433,7 +435,10 @@ fn shell_env_scripts_auto_detect_and_multishell_symlink() {
                 .strip_suffix('\'')
         })
         .unwrap();
-    assert_eq!(fs::read_link(ms).unwrap(), f.data.join("versions/0.9.0"));
+    assert!(nshvm::paths::same_target(
+        Path::new(ms),
+        &f.data.join("versions/0.9.0")
+    ));
 
     assert!(text(
         &f.cmd(&["env"])

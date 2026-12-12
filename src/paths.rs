@@ -24,7 +24,7 @@ impl Paths {
             .or_else(|| dirs::data_local_dir().map(|d| d.join("nshvm")))
             .ok_or_else(|| anyhow!("could not determine data directory"))?;
         let config_dir = env_dir("NSHVM_CONFIG_DIR")
-            .or_else(|| dirs::home_dir().map(|h| h.join(".config/nshvm")))
+            .or_else(|| home_dir().map(|h| h.join(".config/nshvm")))
             .ok_or_else(|| anyhow!("could not determine config directory"))?;
         Ok(Self {
             data_dir,
@@ -110,6 +110,26 @@ pub fn env_dir(k: &str) -> Option<PathBuf> {
     env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env_dir("USERPROFILE")
+            .or_else(|| env_dir("HOME"))
+            .or_else(dirs::home_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir()
+    }
+}
+
+pub fn same_target(link: &Path, target: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(link), fs::canonicalize(target)) {
+        return a == b;
+    }
+    fs::read_link(link).ok().as_deref() == Some(target)
+}
+
 pub fn update_symlink(link: &Path, target: &Path) -> Result<()> {
     let parent = link
         .parent()
@@ -137,14 +157,55 @@ pub fn update_symlink(link: &Path, target: &Path) -> Result<()> {
     {
         use std::os::windows::fs::symlink_dir;
         if let Ok(meta) = fs::symlink_metadata(link) {
-            let rm = if meta.is_dir() {
-                fs::remove_dir(link)
+            let rm = if meta.is_dir() || meta.file_type().is_symlink() {
+                fs::remove_dir(link).or_else(|_| fs::remove_file(link))
             } else {
                 fs::remove_file(link)
             };
             rm.with_context(|| format!("remove {}", link.display()))?;
         }
-        symlink_dir(target, link)
-            .with_context(|| format!("create symlink {} -> {}", link.display(), target.display()))
+        match symlink_dir(target, link) {
+            Ok(()) => Ok(()),
+            Err(symlink_err) => create_windows_junction(link, target).with_context(|| {
+                format!(
+                    "create symlink {} -> {} (symlink failed: {symlink_err}; junction fallback also failed)",
+                    link.display(),
+                    target.display()
+                )
+            }),
+        }
     }
+}
+
+#[cfg(windows)]
+fn create_windows_junction(link: &Path, target: &Path) -> Result<()> {
+    let abs_target = if target.is_relative() {
+        env::current_dir()
+            .context("resolve current dir for junction target")?
+            .join(target)
+    } else {
+        target.to_path_buf()
+    };
+    let status = process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:NSHVM_JUNCTION_LINK -Target $env:NSHVM_JUNCTION_TARGET | Out-Null",
+        ])
+        .env("NSHVM_JUNCTION_LINK", link)
+        .env("NSHVM_JUNCTION_TARGET", &abs_target)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::piped())
+        .output()
+        .context("spawn powershell for directory junction")?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        anyhow::bail!(
+            "powershell New-Item Junction exited with {}: {stderr}",
+            status.status
+        );
+    }
+    Ok(())
 }

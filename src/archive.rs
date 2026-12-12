@@ -1,12 +1,12 @@
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context};
 use flate2::read::GzDecoder;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use sha2::{Digest, Sha256};
-use tar::Archive;
+use tar::{Archive, EntryType};
 use tempfile::{Builder, TempDir};
 use zip::ZipArchive;
 
@@ -50,6 +50,7 @@ pub fn asset_name_for_prefix(prefix: &str, os: &str, arch: &str) -> Result<Strin
 
 pub fn parse_sha256(text: &str) -> Result<String> {
     let h = text
+        .trim_start_matches('\u{FEFF}')
         .split_whitespace()
         .next()
         .unwrap_or("")
@@ -109,14 +110,45 @@ pub fn fetch_and_unpack(
     fs::create_dir_all(&stage).context("stage")?;
     let f = File::open(&archive).context("open archive")?;
     if asset.ends_with(".tar.gz") {
-        Archive::new(GzDecoder::new(f))
-            .unpack(&stage)
-            .context("unpack tar.gz")?;
+        let mut tar = Archive::new(GzDecoder::new(f));
+        for entry in tar.entries().context("read tar entries")? {
+            let mut entry = entry.context("read tar entry")?;
+            let path = entry.path().context("read tar entry path")?;
+            if matches!(
+                entry.header().entry_type(),
+                EntryType::Symlink | EntryType::Link
+            ) {
+                bail!(
+                    "archive contains unsupported link entry: {}",
+                    path.display()
+                );
+            }
+            if path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                bail!("unsafe archive entry path: {}", path.display());
+            }
+            entry.unpack_in(&stage).context("unpack tar.gz")?;
+        }
     } else if asset.ends_with(".zip") {
-        ZipArchive::new(f)
-            .context("open zip")?
-            .extract(&stage)
-            .context("extract zip")?;
+        let mut zip = ZipArchive::new(f).context("open zip")?;
+        for i in 0..zip.len() {
+            let entry = zip.by_index(i).context("read zip entry")?;
+            let name = entry.name();
+            if entry.is_symlink() {
+                bail!("archive contains unsupported symlink entry: {name}");
+            }
+            if name.starts_with(['/', '\\'])
+                || name.split(['/', '\\']).any(|s| s == "..")
+                || entry.enclosed_name().is_none()
+            {
+                bail!("unsafe zip entry path: {name}");
+            }
+        }
+        zip.extract(&stage).context("extract zip")?;
     } else {
         bail!("unsupported archive format: {asset}");
     }

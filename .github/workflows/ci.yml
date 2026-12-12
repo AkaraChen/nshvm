@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Format, Clippy, and Test
+  fmt:
+    name: Format
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,13 +24,29 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --check
+
+  test:
+    name: Clippy, Test, and Installer E2E (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -38,5 +54,181 @@ jobs:
       - name: Run tests
         run: cargo test
 
-      - name: Check install.sh POSIX syntax
-        run: sh -n install.sh
+      - name: Check install.sh POSIX syntax and offline mock E2E
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          set -eu
+          sh -n install.sh
+
+          TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nshvm-ci-e2e.XXXXXX")"
+          trap 'rm -rf "$TMP_ROOT"' EXIT INT TERM
+
+          case "$(uname -s)" in
+            Darwin) OS="macos" ;;
+            Linux) OS="linux" ;;
+            *) echo "unexpected OS" >&2; exit 1 ;;
+          esac
+          case "$(uname -m)" in
+            x86_64|amd64) ARCH="x86_64" ;;
+            arm64|aarch64) ARCH="arm64" ;;
+            *) echo "unexpected ARCH" >&2; exit 1 ;;
+          esac
+
+          ASSET="nshvm-${OS}-${ARCH}.tar.gz"
+          MOCK_BASE="${TMP_ROOT}/mock"
+          DL_DIR="${MOCK_BASE}/releases/download/v9.9.9"
+          mkdir -p "$DL_DIR" "${TMP_ROOT}/pkg/nshvm/bin"
+
+          cat > "${TMP_ROOT}/pkg/nshvm/bin/nshvm" <<'EOF'
+          #!/bin/sh
+          echo "mock-nshvm 9.9.9"
+          EOF
+          chmod 644 "${TMP_ROOT}/pkg/nshvm/bin/nshvm"
+
+          tar -czf "${DL_DIR}/${ASSET}" -C "${TMP_ROOT}/pkg" nshvm
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA="$(sha256sum "${DL_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+          else
+            SHA="$(shasum -a 256 "${DL_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+          fi
+          printf '%s  %s\n' "$SHA" "$ASSET" > "${DL_DIR}/${ASSET}.sha256"
+          printf '{"tag_name":"v9.9.9"}\n' > "${MOCK_BASE}/releases/latest"
+
+          # 1. Normal offline install
+          OUT_BIN="${TMP_ROOT}/install-ok"
+          NSHVM_RELEASE_BASE="file://${MOCK_BASE}" \
+            NSHVM_INSTALL_DIR="$OUT_BIN" \
+            sh install.sh
+          test -x "${OUT_BIN}/nshvm"
+          [ "$("${OUT_BIN}/nshvm")" = "mock-nshvm 9.9.9" ]
+
+          # 2. Install path containing spaces
+          SPACE_BIN="${TMP_ROOT}/install with spaces/bin"
+          NSHVM_RELEASE_BASE="file://${MOCK_BASE}" \
+            NSHVM_INSTALL_DIR="$SPACE_BIN" \
+            sh install.sh
+          test -x "${SPACE_BIN}/nshvm"
+          [ "$("${SPACE_BIN}/nshvm")" = "mock-nshvm 9.9.9" ]
+
+          # 3. SHA-256 mismatch rejection
+          printf '%064d  %s\n' 0 "$ASSET" > "${DL_DIR}/${ASSET}.sha256"
+          BAD_BIN="${TMP_ROOT}/install-bad-sha"
+          if NSHVM_RELEASE_BASE="file://${MOCK_BASE}" \
+            NSHVM_INSTALL_DIR="$BAD_BIN" \
+            sh install.sh >"${TMP_ROOT}/bad.out" 2>"${TMP_ROOT}/bad.err"; then
+            echo "expected install.sh to reject mismatched SHA-256" >&2
+            exit 1
+          fi
+          grep -q "SHA-256 mismatch" "${TMP_ROOT}/bad.err"
+          test ! -e "${BAD_BIN}/nshvm"
+
+      - name: Check install.ps1 syntax and offline mock E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # 1. PowerShell AST syntax check
+          $tokens = $null
+          $errors = $null
+          $scriptPath = (Resolve-Path '.\install.ps1').Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
+          # 2. Prepare offline mock HTTP release directory
+          $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("nshvm-ps1-e2e-" + [System.Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+
+          $serverProc = $null
+          try {
+            $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+            $assetArch = if ($arch -eq 'arm64') { 'arm64' } else { 'x86_64' }
+            $asset = "nshvm-windows-$assetArch.zip"
+
+            $mockBase = Join-Path $tmpRoot 'mock'
+            $dlDir = Join-Path $mockBase 'releases\download\v9.9.9'
+            $pkgBinDir = Join-Path $tmpRoot 'pkg\nshvm\bin'
+            New-Item -ItemType Directory -Path $dlDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $pkgBinDir -Force | Out-Null
+
+            # Package the just-built nshvm.exe into a nested zip
+            $builtBin = (Resolve-Path '.\target\debug\nshvm.exe').Path
+            Copy-Item -Path $builtBin -Destination (Join-Path $pkgBinDir 'nshvm.exe') -Force
+            $zipPath = Join-Path $dlDir $asset
+            Compress-Archive -Path (Join-Path $tmpRoot 'pkg\nshvm') -DestinationPath $zipPath -Force
+
+            $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $shaPath = "$zipPath.sha256"
+            Set-Content -Path $shaPath -Value "$sha  $asset" -Encoding ascii
+            Set-Content -Path (Join-Path $mockBase 'releases\latest') -Value '{"tag_name":"v9.9.9"}' -Encoding ascii
+
+            # Pick a free TCP port and serve $mockBase on 127.0.0.1
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $port = $listener.LocalEndpoint.Port
+            $listener.Stop()
+
+            $serverProc = Start-Process -FilePath python -ArgumentList @(
+              '-m', 'http.server', "$port",
+              '--bind', '127.0.0.1',
+              '--directory', $mockBase
+            ) -PassThru -NoNewWindow
+
+            $baseUrl = "http://127.0.0.1:$port"
+            $ready = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              try {
+                Invoke-WebRequest -Uri "$baseUrl/releases/latest" -UseBasicParsing | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 100
+              }
+            }
+            if (-not $ready) {
+              throw "Local mock HTTP server failed to start on $baseUrl"
+            }
+
+            # 3. Normal offline extract & install (with spaces in InstallDir)
+            $installDir = Join-Path $tmpRoot 'install with spaces\bin'
+            & $scriptPath -ReleaseBase $baseUrl -InstallDir $installDir
+            $installedExe = Join-Path $installDir 'nshvm.exe'
+            if (-not (Test-Path $installedExe -PathType Leaf)) {
+              throw "Expected $installedExe to be installed"
+            }
+            $verOut = & $installedExe --version
+            if ($LASTEXITCODE -ne 0 -or $verOut -notmatch 'nshvm') {
+              throw "Installed nshvm.exe failed to run: $verOut"
+            }
+
+            # 4. SHA-256 mismatch rejection
+            Set-Content -Path $shaPath -Value (('0' * 64) + "  $asset") -Encoding ascii
+            $badDir = Join-Path $tmpRoot 'install-bad-sha'
+            $failed = $false
+            try {
+              & $scriptPath -ReleaseBase $baseUrl -InstallDir $badDir
+            } catch {
+              if ($_.Exception.Message -match 'SHA-256 mismatch') {
+                $failed = $true
+              } else {
+                throw
+              }
+            }
+            if (-not $failed) {
+              throw 'Expected install.ps1 to reject mismatched SHA-256'
+            }
+            if (Test-Path (Join-Path $badDir 'nshvm.exe')) {
+              throw 'nshvm.exe should not exist after SHA-256 mismatch'
+            }
+          } finally {
+            if ($serverProc -and -not $serverProc.HasExited) {
+              Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $tmpRoot) {
+              Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }

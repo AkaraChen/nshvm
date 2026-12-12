@@ -25,6 +25,7 @@ impl Config {
     }
 
     pub fn parse(content: &str) -> Result<Self> {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let mut cfg: Self = toml::from_str(content)?;
         cfg.token = cfg.token.filter(|s| !s.trim().is_empty());
         cfg.proxy = cfg.proxy.filter(|s| !s.trim().is_empty());

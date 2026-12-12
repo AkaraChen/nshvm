@@ -13,7 +13,7 @@ pub struct Version(semver::Version);
 
 impl Version {
     pub fn parse(raw: &str) -> Result<Self> {
-        let s = raw.trim();
+        let s = raw.trim_start_matches('\u{FEFF}').trim();
         let bare = s.strip_prefix('v').unwrap_or(s);
         let v = semver::Version::parse(bare)
             .ok()
@@ -51,7 +51,7 @@ pub enum VersionSpec {
 
 impl VersionSpec {
     pub fn parse(raw: &str) -> Result<Self> {
-        let s = raw.trim();
+        let s = raw.trim_start_matches('\u{FEFF}').trim();
         if s.is_empty() || s.contains(['\n', '\r']) {
             bail!("invalid version spec '{s}'");
         }

@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use crate::alias::{
     get_alias, list_aliases, remove_alias, resolve_alias_chain, set_alias, DEFAULT_ALIAS,
 };
-use crate::paths::{update_symlink, Paths};
+use crate::paths::{same_target, update_symlink, Paths};
 use crate::release::{download_and_install, install_versions, InstallOutcome, ReleaseSource};
 use crate::self_update;
 use crate::shell::{configure_rc, Shell};
@@ -295,10 +295,7 @@ fn cmd_use(
         out.push(format!("Installed nsh v{v} to {}", dir.display()));
     }
     if let Some(ms) = Paths::multishell_path_from_env() {
-        if !installed_now
-            && silent_if_unchanged
-            && fs::read_link(&ms).ok().as_deref() == Some(dir.as_path())
-        {
+        if !installed_now && silent_if_unchanged && same_target(&ms, &dir) {
             return Ok(String::new());
         }
         update_symlink(&ms, &dir)?;

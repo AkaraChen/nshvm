@@ -1,7 +1,9 @@
 mod common;
 
 use std::fs;
-use std::process::{Command, Output};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Output;
 
 use common::{spawn_release_server, text, Fixture, MockProxy, MockServer};
 use nshvm::config::Config;
