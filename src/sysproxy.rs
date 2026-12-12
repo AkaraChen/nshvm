@@ -1,4 +1,8 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
+
+use ipnet::IpNet;
+use url::Url;
+use wildmatch::WildMatch;
 
 /// System-level proxy settings read from the operating system.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,74 +55,44 @@ pub fn detect_system_proxy() -> Option<SystemProxyConfig> {
     (!cfg.is_empty()).then_some(cfg)
 }
 
-/// Normalize a proxy URL for `ureq::Proxy::new`:
-/// - Trims surrounding whitespace
-/// - Lowercases the scheme prefix
+/// Normalize a proxy URL for `ureq::Proxy::new` via `url::Url`:
+/// - Lowercases the scheme prefix and validates URL syntax
 /// - Maps `socks5h://` to `socks5://` (`ureq` 2.x uses `socks::Socks5Stream`,
 ///   which already performs remote DNS resolution, and rejects the `socks5h` scheme literal)
 pub fn normalize_proxy_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let lower = scheme.to_ascii_lowercase();
-        let mapped = if lower == "socks5h" {
-            "socks5"
-        } else {
-            lower.as_str()
-        };
-        format!("{mapped}://{rest}")
-    } else {
-        trimmed.to_string()
+    let Ok(mut url) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if url.scheme() == "socks5h" {
+        let _ = url.set_scheme("socks5");
     }
+    url.as_str().trim_end_matches('/').to_string()
 }
 
-/// Format an OS-supplied proxy host and optional port into a normalized proxy URL.
+/// Format an OS-supplied proxy host and optional port into a normalized proxy URL using `url::Url`.
 pub fn format_proxy_url(default_scheme: &str, raw_host: &str, port: Option<u16>) -> Option<String> {
     let host = raw_host.trim();
     if host.is_empty() {
         return None;
     }
-    if host.contains("://") {
-        let normalized = normalize_proxy_url(host);
-        if let Some(p) = port.filter(|&p| p > 0) {
-            // Only append port if the URL does not already specify one.
-            let after_scheme = normalized.split_once("://").map_or("", |(_, r)| r);
-            let authority = after_scheme.split('/').next().unwrap_or("");
-            let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-            let has_port = if let Some(tail) = host_port.strip_prefix('[') {
-                tail.contains("]:")
-            } else {
-                host_port.contains(':')
-            };
-            if !has_port {
-                return Some(format!("{normalized}:{p}"));
-            }
-        }
-        return Some(normalized);
-    }
-
-    let port = port.filter(|&p| p > 0);
-    // Check if host already includes a port (e.g. `127.0.0.1:7890` or `[::1]:7890`).
-    let host_already_has_port = if let Some(tail) = host.strip_prefix('[') {
-        tail.contains("]:")
-    } else {
-        host.rsplit_once(':')
-            .is_some_and(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok())
-    };
-
-    if host_already_has_port {
-        return Some(format!("{default_scheme}://{host}"));
-    }
-
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
+    let candidate = if host.contains("://") {
         host.to_string()
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        format!("{default_scheme}://[{host}]")
+    } else {
+        format!("{default_scheme}://{host}")
     };
-
-    match port {
-        Some(p) => Some(format!("{default_scheme}://{formatted_host}:{p}")),
-        None => Some(format!("{default_scheme}://{formatted_host}")),
+    let mut url = Url::parse(&candidate).ok()?;
+    if url.scheme() == "socks5h" {
+        let _ = url.set_scheme("socks5");
     }
+    if let Some(p) = port.filter(|&p| p > 0) {
+        if url.port().is_none() {
+            let _ = url.set_port(Some(p));
+        }
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 /// Match a single `NO_PROXY` or OS bypass entry against a normalized (lowercase, unbracketed) host and port.
@@ -130,102 +104,33 @@ pub fn matches_bypass_entry(raw_entry: &str, host: &str, port: u16) -> bool {
     if entry == "*" {
         return true;
     }
-
-    // CIDR match (e.g. `127.0.0.0/8`, `192.168.0.0/16`, `::1/128`, `fe80::/10`).
-    if let Some((net_str, prefix_str)) = entry.split_once('/') {
-        if let (Ok(net_ip), Ok(prefix_len), Ok(host_ip)) = (
-            net_str.trim_matches(['[', ']']).parse::<IpAddr>(),
-            prefix_str.parse::<u8>(),
-            host.parse::<IpAddr>(),
-        ) {
-            return ip_in_cidr(host_ip, net_ip, prefix_len);
-        }
+    if let (Ok(net), Ok(ip)) = (entry.parse::<IpNet>(), host.parse::<IpAddr>()) {
+        return net.contains(&ip);
+    }
+    if entry.contains('*') {
+        return WildMatch::new(&entry).matches(host);
     }
 
-    let (pat_host, pat_port) =
-        if let Some((h, tail)) = entry.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            (
-                h,
-                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-            )
-        } else if let Some((h, p)) = entry
-            .rsplit_once(':')
-            .filter(|(h, p)| !h.contains(':') && p.parse::<u16>().is_ok())
-        {
-            (h, p.parse().ok())
-        } else {
-            (entry.as_str(), None)
-        };
+    let (pat_host, pat_port) = if entry.parse::<IpAddr>().is_ok() {
+        (entry, None)
+    } else if let Ok(parsed) = Url::parse(&format!("proxy://{entry}")) {
+        (
+            parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .to_string(),
+            parsed.port(),
+        )
+    } else {
+        (entry, None)
+    };
 
     if pat_port.is_some_and(|p| p != port) {
         return false;
     }
-
-    if pat_host.contains('*') {
-        return wildcard_match(pat_host, host);
-    }
-
     let pat = pat_host.trim_start_matches('.');
     !pat.is_empty() && (host == pat || host.ends_with(&format!(".{pat}")))
-}
-
-fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
-    match (ip, net) {
-        (IpAddr::V4(ip), IpAddr::V4(net)) => {
-            if prefix_len > 32 {
-                return false;
-            }
-            let mask = if prefix_len == 0 {
-                0u32
-            } else {
-                !0u32 << (32 - prefix_len)
-            };
-            (u32::from(ip) & mask) == (u32::from(net) & mask)
-        }
-        (IpAddr::V6(ip), IpAddr::V6(net)) => {
-            if prefix_len > 128 {
-                return false;
-            }
-            let mask = if prefix_len == 0 {
-                0u128
-            } else {
-                !0u128 << (128 - prefix_len)
-            };
-            (u128::from(ip) & mask) == (u128::from(net) & mask)
-        }
-        _ => false,
-    }
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-
-    let mut rest = text;
-    if let Some(first) = parts.first().filter(|s| !s.is_empty()) {
-        let Some(after) = rest.strip_prefix(first) else {
-            return false;
-        };
-        rest = after;
-    }
-    if let Some(last) = parts.last().filter(|s| !s.is_empty()) {
-        let Some(before) = rest.strip_suffix(last) else {
-            return false;
-        };
-        rest = before;
-    }
-    for mid in &parts[1..parts.len() - 1] {
-        if mid.is_empty() {
-            continue;
-        }
-        let Some(idx) = rest.find(mid) else {
-            return false;
-        };
-        rest = &rest[idx + mid.len()..];
-    }
-    true
 }
 
 /// Parse Windows `ProxyServer` and optional `ProxyOverride` registry values into `SystemProxyConfig`.

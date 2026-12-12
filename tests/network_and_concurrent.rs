@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-<<<<<<< HEAD
-use common::{build_archive, spawn_release_server, text, Fixture, MockProxy, MockServer};
+use common::{
+    build_archive, spawn_release_server, text, Fixture, MockProxy, MockServer, MockSocks5Proxy,
+};
 use indicatif::{MultiProgress, ProgressDrawTarget, TermLike};
 use nshvm::archive::AssetStream;
 use nshvm::config::Config;
@@ -19,14 +20,8 @@ use nshvm::net::{HttpClient, NetworkConfig};
 use nshvm::paths::Paths;
 use nshvm::release::{ReleaseBackend, ReleaseInfo};
 use nshvm::self_update;
-use nshvm::version::Version;
-=======
-use common::{spawn_release_server, text, Fixture, MockProxy, MockServer, MockSocks5Proxy};
-use nshvm::config::Config;
-use nshvm::net::{HttpClient, NetworkConfig};
-use nshvm::paths::Paths;
 use nshvm::sysproxy::{normalize_proxy_url, SystemProxyConfig};
->>>>>>> e209caa (feat(net): add cross-platform OS system proxy detection and SOCKS5 support)
+use nshvm::version::Version;
 
 fn spawn_auth_server(accept_token: Option<&str>, rl_status: u16, reset_ts: u64) -> MockServer {
     let expected = accept_token.map(|t| format!("Bearer {t}"));
