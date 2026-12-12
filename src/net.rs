@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
-use url::Url;
+use reqwest::blocking::{Client, Response};
+use reqwest::{NoProxy, Proxy};
 
 use crate::config::Config;
 use crate::Result;
@@ -20,6 +21,7 @@ pub struct NetworkConfig {
     pub token: Option<String>,
     pub proxy: Option<String>,
     pub no_gh_auth: bool,
+    pub no_system_proxy: bool,
     pub gh_bin: Option<String>,
     pub gh_timeout: Option<Duration>,
     pub env_http_proxy: Option<String>,
@@ -34,6 +36,7 @@ impl fmt::Debug for NetworkConfig {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("proxy", &self.proxy)
             .field("no_gh_auth", &self.no_gh_auth)
+            .field("no_system_proxy", &self.no_system_proxy)
             .finish_non_exhaustive()
     }
 }
@@ -50,9 +53,8 @@ impl NetworkConfig {
                 .or_else(|| env_non_empty("GH_TOKEN"))
                 .or_else(|| non_empty(cfg.token.as_deref())),
             proxy: non_empty(cli_proxy).or_else(|| non_empty(cfg.proxy.as_deref())),
-            no_gh_auth: env_non_empty("NSHVM_NO_GH_AUTH").is_some_and(|v| {
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            }),
+            no_gh_auth: env_flag("NSHVM_NO_GH_AUTH"),
+            no_system_proxy: env_flag("NSHVM_NO_SYSTEM_PROXY"),
             gh_bin: env_non_empty("NSHVM_GH_BIN"),
             gh_timeout: env_non_empty("NSHVM_GH_TIMEOUT_MS")
                 .and_then(|v| v.parse().ok())
@@ -63,38 +65,10 @@ impl NetworkConfig {
             env_no_proxy: env_non_empty("NO_PROXY").or_else(|| env_non_empty("no_proxy")),
         }
     }
-
-    pub fn proxy_for_url(&self, raw_url: &str) -> Option<&str> {
-        if let Some(ref explicit) = self.proxy {
-            return Some(explicit);
-        }
-        let Ok(parsed) = Url::parse(raw_url) else {
-            return self.env_all_proxy.as_deref();
-        };
-        let host = parsed
-            .host_str()
-            .unwrap_or("")
-            .trim_matches(['[', ']'])
-            .to_ascii_lowercase();
-        let port = parsed.port_or_known_default().unwrap_or(0);
-        if self
-            .env_no_proxy
-            .as_deref()
-            .is_some_and(|np| matches_no_proxy(np, &host, port))
-        {
-            return None;
-        }
-        match parsed.scheme() {
-            "https" => self.env_https_proxy.as_deref(),
-            "http" => self.env_http_proxy.as_deref(),
-            _ => None,
-        }
-        .or(self.env_all_proxy.as_deref())
-    }
 }
 
 pub struct HttpBody {
-    pub reader: Box<dyn Read + Send + Sync>,
+    pub reader: Box<dyn Read + Send>,
     pub content_length: Option<u64>,
 }
 
@@ -124,46 +98,79 @@ impl HttpClient {
 
     pub fn get_text(&self, url: &str, accept: Option<&str>) -> Result<String> {
         self.send(url, accept)?
-            .into_string()
+            .text()
             .with_context(|| url.to_string())
     }
 
     pub fn get_reader(&self, url: &str) -> Result<HttpBody> {
         let resp = self.send(url, None)?;
-        let content_length = resp
-            .header("Content-Length")
-            .and_then(|s| s.trim().parse().ok());
+        let content_length = resp.content_length();
         Ok(HttpBody {
-            reader: resp.into_reader(),
+            reader: Box::new(resp),
             content_length,
         })
     }
 
-    fn send(&self, url: &str, accept: Option<&str>) -> Result<ureq::Response> {
-        let mut builder = ureq::AgentBuilder::new();
-        if let Some(proxy_url) = self.config.proxy_for_url(url) {
-            let proxy = ureq::Proxy::new(proxy_url)
-                .with_context(|| format!("invalid proxy URL '{proxy_url}'"))?;
-            builder = builder.proxy(proxy);
+    /// Build a `reqwest::blocking::Client` respecting the 4-tier proxy precedence:
+    /// `--proxy` > `config.toml` (`proxy`) > env (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` + `NO_PROXY`)
+    /// > OS System Proxy (via `reqwest`'s `system-proxy` / `hyper-util` `client-proxy-system`).
+    fn build_client(&self) -> Result<Client> {
+        let mut builder = Client::builder().user_agent(UA);
+
+        if let Some(ref explicit) = self.config.proxy {
+            let proxy =
+                Proxy::all(explicit).with_context(|| format!("invalid proxy URL '{explicit}'"))?;
+            builder = builder.no_proxy().proxy(proxy);
+        } else if self.config.no_system_proxy {
+            builder = builder.no_proxy();
+            let no_proxy = self
+                .config
+                .env_no_proxy
+                .as_deref()
+                .and_then(NoProxy::from_string);
+            if let Some(ref p) = self.config.env_https_proxy {
+                let proxy = Proxy::https(p)
+                    .with_context(|| format!("invalid proxy URL '{p}'"))?
+                    .no_proxy(no_proxy.clone());
+                builder = builder.proxy(proxy);
+            }
+            if let Some(ref p) = self.config.env_http_proxy {
+                let proxy = Proxy::http(p)
+                    .with_context(|| format!("invalid proxy URL '{p}'"))?
+                    .no_proxy(no_proxy.clone());
+                builder = builder.proxy(proxy);
+            }
+            if let Some(ref p) = self.config.env_all_proxy {
+                let proxy = Proxy::all(p)
+                    .with_context(|| format!("invalid proxy URL '{p}'"))?
+                    .no_proxy(no_proxy);
+                builder = builder.proxy(proxy);
+            }
         }
-        let agent = builder.build();
+        // Otherwise reqwest's default `system-proxy` feature automatically checks
+        // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY first, then falls back to OS System Proxy
+        // (macOS SystemConfiguration, Windows Internet Settings registry, Linux env).
+
+        builder.build().context("failed to build HTTP client")
+    }
+
+    fn send(&self, url: &str, accept: Option<&str>) -> Result<Response> {
+        let client = self.build_client()?;
 
         let cached_gh = self.gh_token.lock().ok().and_then(|g| g.clone().flatten());
         let initial_token = self.config.token.clone().or(cached_gh);
         let is_anon = initial_token.is_none();
 
-        let err = match send_once(&agent, url, accept, initial_token.as_deref()) {
+        let (is_rl, primary_err) = match send_once(&client, url, accept, initial_token.as_deref()) {
             Ok(resp) => return Ok(resp),
-            Err(e) => *e,
+            Err(err) => err,
         };
-        let (is_rl, primary_err) = classify_error(url, err);
         if is_rl && is_anon && !self.config.no_gh_auth {
             if let Some(gh_tok) = self.discover_gh_token() {
                 eprintln!(
                     "note: GitHub API rate limit reached; retrying with token from `gh auth token`"
                 );
-                return send_once(&agent, url, accept, Some(&gh_tok))
-                    .map_err(|e| classify_error(url, *e).1);
+                return send_once(&client, url, accept, Some(&gh_tok)).map_err(|(_, err)| err);
             }
         }
         Err(primary_err)
@@ -183,43 +190,47 @@ impl HttpClient {
 }
 
 fn send_once(
-    agent: &ureq::Agent,
+    client: &Client,
     url: &str,
     accept: Option<&str>,
     token: Option<&str>,
-) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
-    let mut req = agent.get(url).set("User-Agent", UA);
+) -> std::result::Result<Response, (bool, anyhow::Error)> {
+    let mut req = client.get(url);
     if let Some(a) = accept {
-        req = req.set("Accept", a);
+        req = req.header("Accept", a);
     }
     if let Some(t) = token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
+        req = req.bearer_auth(t);
     }
-    req.call().map_err(Box::new)
+    let resp = req.send().map_err(|e| (false, anyhow!("{url}: {e}")))?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    Err(classify_status(url, resp))
 }
 
-fn classify_error(url: &str, err: ureq::Error) -> (bool, anyhow::Error) {
-    match err {
-        ureq::Error::Status(status, resp) => {
-            let remaining = resp
-                .header("x-ratelimit-remaining")
-                .map(str::trim)
-                .map(str::to_string);
-            let reset = resp
-                .header("x-ratelimit-reset")
-                .map(str::trim)
-                .map(str::to_string);
-            let body = resp.into_string().unwrap_or_default();
-            if matches!(status, 403 | 429)
-                && (remaining.as_deref() == Some("0")
-                    || body.to_ascii_lowercase().contains("rate limit exceeded"))
-            {
-                (true, format_rate_limit_error(url, status, reset.as_deref()))
-            } else {
-                (false, anyhow!("{url}: status code {status}"))
-            }
-        }
-        ureq::Error::Transport(t) => (false, anyhow!("{url}: {t}")),
+fn classify_status(url: &str, resp: Response) -> (bool, anyhow::Error) {
+    let status = resp.status().as_u16();
+    let remaining = resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(str::to_string);
+    let reset = resp
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(str::to_string);
+    let body = resp.text().unwrap_or_default();
+    if matches!(status, 403 | 429)
+        && (remaining.as_deref() == Some("0")
+            || body.to_ascii_lowercase().contains("rate limit exceeded"))
+    {
+        (true, format_rate_limit_error(url, status, reset.as_deref()))
+    } else {
+        (false, anyhow!("{url}: status code {status}"))
     }
 }
 
@@ -286,29 +297,7 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().and_then(|v| non_empty(Some(&v)))
 }
 
-fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
-    no_proxy.split(',').any(|raw| {
-        let entry = raw.trim().to_ascii_lowercase();
-        if entry == "*" {
-            return true;
-        }
-        let (pat_host, pat_port) =
-            if let Some((h, tail)) = entry.strip_prefix('[').and_then(|s| s.split_once(']')) {
-                (
-                    h,
-                    tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-                )
-            } else if let Some((h, p)) = entry
-                .rsplit_once(':')
-                .filter(|(_, p)| p.parse::<u16>().is_ok())
-            {
-                (h, p.parse().ok())
-            } else {
-                (entry.as_str(), None)
-            };
-        let pat = pat_host.trim_start_matches('.');
-        !pat.is_empty()
-            && pat_port.is_none_or(|p| p == port)
-            && (host == pat || host.ends_with(&format!(".{pat}")))
-    })
+fn env_flag(key: &str) -> bool {
+    env_non_empty(key)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
