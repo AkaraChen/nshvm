@@ -23,7 +23,7 @@ Inspired by [`fnm`](https://github.com/Schniz/fnm) — a single cross-platform s
 - **Multi-Version & Concurrent Management** — Easily install, switch, and uninstall multiple `nsh` versions; install multiple versions in a single command (up to 4 concurrent downloads) with live progress bars in TTY terminals.
 - **Flexible Version Specs** — Full support for exact versions (with optional `v` prefix), semver ranges (`^0.9`, `~0.8.0`, `0.9`, `>=0.8.0 <0.9.0`), `latest`, `lts`, custom persistent aliases, and `.nsh_version` files.
 - **Auto-Install on `use`** — Running `nshvm use` automatically downloads, verifies, and activates the target version if it is not installed locally.
-- **Major Shells & Auto-Switch on `cd`** — Native support for **Bash**, **Zsh**, **Fish**, and **PowerShell** with per-shell `multishell` symlinks for session isolation; enable automatic version switching on directory change with one command (`nshvm init --use-on-cd`).
+- **Major Shells & Auto-Switch on `cd`** — Native support for **Bash**, **Zsh**, **Fish**, and **PowerShell** with per-shell `multishell` symlinks for session isolation; enable automatic version switching on directory change with one command (`nshvm init --use-on-cd`). When `.nsh_version` points to an uninstalled version or a spec requiring network resolution (`latest`/`lts`/unmatched range), the `cd` hook prints a warning instead of blocking `cd` with a download.
 - **Strict SHA-256 Verification** — Both `nsh` installations and `nshvm self-update` verify the release `.sha256` checksum and abort immediately while cleaning up temporary files on any mismatch.
 - **Smart GitHub Token & Rate-Limit Fallback** — Supports `--token`, `GITHUB_TOKEN` / `GH_TOKEN`, and `config.toml`; when an anonymous request hits GitHub API rate limits (HTTP 403/429), `nshvm` automatically fetches a token via `gh auth token` and retries seamlessly.
 - **Full Proxy & System Proxy Support** — Supports `--proxy`, `config.toml`, standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables, and automatic OS System Proxy detection (macOS SystemConfiguration, Windows Internet Settings, Linux environment proxies) for both HTTP/HTTPS and SOCKS5 proxies.
@@ -167,6 +167,8 @@ nshvm env --shell powershell --use-on-cd | Out-String | Invoke-Expression
 
 > [!TIP]
 > `--shell` accepts `bash`, `zsh`, `fish`, and `powershell` (or the `pwsh` alias). When omitted, `nshvm` auto-detects the shell from `$SHELL` / `$PSModulePath`. Restart your terminal or `source` the profile file for changes to take effect.
+>
+> With `--use-on-cd`, the `cd` hook runs `nshvm use --silent-if-unchanged --no-install` so directory changes stay instant and strictly offline: if `.nsh_version` references an uninstalled version or a spec requiring network resolution (`latest`, `lts`, or an unmatched semver range), `nshvm` prints a `warning:` to `stderr` prompting you to run `nshvm install ...` or `nshvm use` manually.
 
 ---
 
@@ -213,7 +215,7 @@ These options can be passed to any subcommand:
 | Command | Description |
 | --- | --- |
 | `nshvm install [VERSIONS]... [--latest]` | Install one or more versions (exact version, semver range, alias, `lts`, `latest`) with up to 4 concurrent downloads; `--latest` installs the latest stable release |
-| `nshvm use [VERSION] [--silent-if-unchanged]` | Activate the target version in the current session (resolves by priority if omitted); auto-installs if missing locally; `--silent-if-unchanged` suppresses output when unchanged |
+| `nshvm use [VERSION] [--silent-if-unchanged] [--no-install]` | Activate the target version in the current session (resolves by priority if omitted); auto-installs if missing locally unless `--no-install` is passed (which stays strictly offline and prints a `warning:` instead); `--silent-if-unchanged` suppresses output when unchanged |
 | `nshvm env [--shell <SHELL>] [--use-on-cd]` | Print shell initialization script (sets `PATH`, `NSHVM_MULTISHELL_PATH`, and optional `cd` hook) |
 | `nshvm init [--shell <SHELL>] [--use-on-cd] [--dry-run] [--uninstall]` | Automatically configure or remove shell rc integration (alias: `nshvm setup`) |
 | `nshvm list` | List all locally installed versions and their associated aliases |

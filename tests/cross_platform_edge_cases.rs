@@ -542,6 +542,7 @@ fn powershell_env_init_and_cd_hook_parse_in_real_pwsh() {
 
     assert!(env_plain.contains("it''s"));
     assert!(env_cd.contains("Set-LocationWithNshvm"));
+    assert!(env_cd.contains("nshvm use --silent-if-unchanged --no-install"));
     assert!(rc_block.contains("Invoke-Expression"));
 
     // Find real pwsh or Windows PowerShell
@@ -996,4 +997,44 @@ fn rc_file_edge_cases_no_trailing_newline_empty_reversed_duplicate_markers_and_t
             "remove should reject: {malformed:?}"
         );
     }
+}
+
+#[test]
+fn use_no_install_unreachable_base_zero_network_and_symlink_unchanged() {
+    let f = Fixture::new();
+    f.add_release("0.8.0", false, false);
+    f.ok(&["install", "0.8.0"]);
+
+    let ms = f.data.join("multishells/no_install_ms");
+    let init = f
+        .cmd(&["use", "0.8.0", "--silent-if-unchanged"])
+        .env("NSHVM_MULTISHELL_PATH", &ms)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let installed_08 = f.data.join("versions/0.8.0");
+    assert!(same_target(&ms, &installed_08));
+
+    let vf = f.work.join(".nsh_version");
+    for spec in ["0.7.0", "latest", "lts", "^2.0"] {
+        fs::write(&vf, format!("{spec}\n")).unwrap();
+        let out = f
+            .run_base(
+                &["use", "--silent-if-unchanged", "--no-install"],
+                "http://127.0.0.1:1",
+            )
+            .env("NSHVM_MULTISHELL_PATH", &ms)
+            .output()
+            .unwrap();
+        let stdout = text(&out.stdout);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{spec}: {stderr}");
+        assert!(stdout.is_empty(), "{spec}: stdout={stdout}");
+        assert!(stderr.contains("warning:"), "{spec}: stderr={stderr}");
+        assert!(
+            same_target(&ms, &installed_08),
+            "{spec}: multishell symlink should remain unchanged"
+        );
+    }
+    assert!(!f.data.join("versions/0.7.0").exists());
 }

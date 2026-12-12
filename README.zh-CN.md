@@ -23,7 +23,7 @@
 - **多版本并发管理** — 轻松安装、切换、卸载多个 `nsh` 版本；单条命令支持同时安装多个版本（最高 4 路并发），TTY 终端下自动展示实时下载进度条。
 - **灵活的版本规范** — 全面支持精确版本号（可带 `v` 前缀）、semver range（`^0.9`、`~0.8.0`、`0.9`、`>=0.8.0 <0.9.0`）、`latest`、`lts`、自定义持久化别名及 `.nsh_version` 文件。
 - **`use` 自动安装** — 运行 `nshvm use` 时若目标版本尚未安装，自动拉取远端发布包、完成校验并直接激活。
-- **全主流 Shell 与 `cd` 自动切换** — 原生支持 **Bash**、**Zsh**、**Fish**、**PowerShell**，通过 per-shell `multishell` 符号链接实现会话隔离；一行 `nshvm init --use-on-cd` 即可启用进入目录自动切换版本。
+- **全主流 Shell 与 `cd` 自动切换** — 原生支持 **Bash**、**Zsh**、**Fish**、**PowerShell**，通过 per-shell `multishell` 符号链接实现会话隔离；一行 `nshvm init --use-on-cd` 即可启用进入目录自动切换版本。若 `.nsh_version` 指向未安装版本或需联网解析的规范（`latest`/`lts`/本地无匹配 range），`cd` hook 仅输出 `warning` 提示而绝不阻塞 `cd` 自动下载。
 - **强制 SHA-256 校验** — 安装 `nsh` 与 `nshvm self-update` 均强制比对发布包对应的 `.sha256` 校验和，不匹配立即中止并清理临时文件。
 - **智能 GitHub Token 与 Rate Limit 回退** — 支持 `--token`、`GITHUB_TOKEN` / `GH_TOKEN` 与 `config.toml`；匿名请求触发 GitHub API 限流（HTTP 403/429）时，自动调用 `gh auth token` 获取凭据并无感重试。
 - **完整代理与系统代理支持** — 支持 `--proxy`、`config.toml`、标准 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量，并自动读取操作系统 System Proxy（macOS SystemConfiguration、Windows Internet Settings、Linux 环境代理），同时支持 HTTP/HTTPS 与 SOCKS5 代理。
@@ -167,6 +167,8 @@ nshvm env --shell powershell --use-on-cd | Out-String | Invoke-Expression
 
 > [!TIP]
 > `--shell` 可选值为 `bash`、`zsh`、`fish`、`powershell`（也接受 `pwsh` 别名）；省略时 `nshvm` 会根据 `$SHELL` / `$PSModulePath` 自动检测。配置完成后重启终端或 `source` 配置文件即可生效。
+>
+> 启用 `--use-on-cd` 后，`cd` hook 会调用 `nshvm use --silent-if-unchanged --no-install`，确保切换目录严格零网络、毫秒级返回：遇到未安装版本或需联网解析的规范（`latest`、`lts` 或本地无匹配的 semver range）时，会在 `stderr` 输出 `warning:` 提示手动执行 `nshvm install ...` 或 `nshvm use`，不会阻塞 `cd` 自动下载。
 
 ---
 
@@ -213,7 +215,7 @@ nshvm current
 | 命令 | 说明 |
 | --- | --- |
 | `nshvm install [VERSIONS]... [--latest]` | 安装一个或多个版本（支持版本号、semver range、别名、`lts`、`latest`），多版本时最高 4 路并发；`--latest` 安装最新稳定版 |
-| `nshvm use [VERSION] [--silent-if-unchanged]` | 在当前会话激活指定版本（省略时按优先级解析）；本地缺失时自动安装；`--silent-if-unchanged` 在版本未变化时静默输出 |
+| `nshvm use [VERSION] [--silent-if-unchanged] [--no-install]` | 在当前会话激活指定版本（省略时按优先级解析）；默认在本地缺失时自动安装；`--no-install` 严格不联网，遇未安装或需联网解析的版本时输出 `warning:` 并正常退出；`--silent-if-unchanged` 在版本未变化时静默输出 |
 | `nshvm env [--shell <SHELL>] [--use-on-cd]` | 输出 Shell 初始化脚本（配置 `PATH`、`NSHVM_MULTISHELL_PATH` 与可选 `cd` hook） |
 | `nshvm init [--shell <SHELL>] [--use-on-cd] [--dry-run] [--uninstall]` | 自动配置或清理 Shell rc 文件（别名：`nshvm setup`） |
 | `nshvm list` | 列出本地已安装的所有版本及其关联别名 |

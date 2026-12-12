@@ -38,7 +38,7 @@ const BASH_SPEC: ShellSpec = ShellSpec {
     name: "bash",
     quote: quote_posix,
     env_body: export_posix,
-    cd_hook: "\n__nshvm_use_on_cd() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\ncd() {\n  builtin cd \"$@\" || return $?\n  __nshvm_use_on_cd\n}",
+    cd_hook: "\n__nshvm_use_on_cd() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged --no-install\n  fi\n}\ncd() {\n  builtin cd \"$@\" || return $?\n  __nshvm_use_on_cd\n}",
     init_cmd: |f| format!("eval \"$(nshvm env --shell bash{f})\""),
     rc_path: |home, _| home.join(".bashrc"),
 };
@@ -47,7 +47,7 @@ const ZSH_SPEC: ShellSpec = ShellSpec {
     name: "zsh",
     quote: quote_posix,
     env_body: export_posix,
-    cd_hook: "\n_nshvm_autoload_hook() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged\n  fi\n}\n(( ${chpwd_functions[(I)_nshvm_autoload_hook]} )) || chpwd_functions+=(_nshvm_autoload_hook)",
+    cd_hook: "\n_nshvm_autoload_hook() {\n  if [[ -f .nsh_version ]]; then\n    nshvm use --silent-if-unchanged --no-install\n  fi\n}\n(( ${chpwd_functions[(I)_nshvm_autoload_hook]} )) || chpwd_functions+=(_nshvm_autoload_hook)",
     init_cmd: |f| format!("eval \"$(nshvm env --shell zsh{f})\""),
     rc_path: |home, _| env_dir("ZDOTDIR").unwrap_or_else(|| home.to_path_buf()).join(".zshrc"),
 };
@@ -56,7 +56,7 @@ const FISH_SPEC: ShellSpec = ShellSpec {
     name: "fish",
     quote: quote_fish,
     env_body: |q| format!("set -gx PATH {q} $PATH;\nset -gx NSHVM_MULTISHELL_PATH {q};"),
-    cd_hook: "\nfunction _nshvm_autoload_hook --on-variable PWD --description 'Change nsh version on directory change'\n    status --is-command-substitution; and return\n    if test -f .nsh_version\n        nshvm use --silent-if-unchanged\n    end\nend",
+    cd_hook: "\nfunction _nshvm_autoload_hook --on-variable PWD --description 'Change nsh version on directory change'\n    status --is-command-substitution; and return\n    if test -f .nsh_version\n        nshvm use --silent-if-unchanged --no-install\n    end\nend",
     init_cmd: |f| format!("nshvm env --shell fish{f} | source"),
     rc_path: |_, cfg| cfg.join("fish/config.fish"),
 };
@@ -65,7 +65,7 @@ const POWERSHELL_SPEC: ShellSpec = ShellSpec {
     name: "powershell",
     quote: quote_powershell,
     env_body: |q| format!("$env:PATH = {q} + [System.IO.Path]::PathSeparator + $env:PATH\n$env:NSHVM_MULTISHELL_PATH = {q}"),
-    cd_hook: "\nfunction Set-LocationWithNshvm {\n    param($path)\n    if ($null -eq $path) {\n        Microsoft.PowerShell.Management\\Set-Location\n    } else {\n        Microsoft.PowerShell.Management\\Set-Location $path\n    }\n    if (Test-Path -Path \".nsh_version\" -PathType Leaf) {\n        nshvm use --silent-if-unchanged\n    }\n}\nSet-Alias -Name cd -Value Set-LocationWithNshvm -Option AllScope -Force",
+    cd_hook: "\nfunction Set-LocationWithNshvm {\n    param($path)\n    if ($null -eq $path) {\n        Microsoft.PowerShell.Management\\Set-Location\n    } else {\n        Microsoft.PowerShell.Management\\Set-Location $path\n    }\n    if (Test-Path -Path \".nsh_version\" -PathType Leaf) {\n        nshvm use --silent-if-unchanged --no-install\n    }\n}\nSet-Alias -Name cd -Value Set-LocationWithNshvm -Option AllScope -Force",
     init_cmd: |f| format!("nshvm env --shell powershell{f} | Out-String | Invoke-Expression"),
     rc_path: |home, cfg| {
         if cfg!(windows) {
