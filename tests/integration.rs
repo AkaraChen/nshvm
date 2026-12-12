@@ -213,7 +213,7 @@ fn offline_e2e_install_list_use_current_default_uninstall_and_nested() {
     assert_eq!(f.ok(&["list-remote", "--limit", "2"]), "v0.9.0\nv0.8.0");
     f.ok(&["install", "v0.8.0"]);
     f.ok(&["install", "--latest"]);
-    let nested_bin = f.data.join("versions/0.9.0/bin");
+    let nested_bin = f.data.join("versions").join("0.9.0").join("bin");
     assert!(nested_bin.join(Paths::bin_name()).is_file());
     #[cfg(unix)]
     assert_eq!(
