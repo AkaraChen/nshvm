@@ -186,17 +186,32 @@ impl HttpClient {
 
         match self.resolve_proxy_for_url(url)? {
             ResolvedProxy::Custom(proxy_url) => {
-                let custom = CustomProxy::http(proxy_url.clone()).with_https(proxy_url);
-                // On libcurl, an unset proxy_bypass lets libcurl fall back to the process
-                // NO_PROXY environment variable. We already evaluated NO_PROXY above (and
-                // explicit --proxy / config.toml must override NO_PROXY=*), so clear it.
-                #[cfg(not(any(windows, target_vendor = "apple")))]
-                let custom = custom.with_bypass("");
-                // On Windows WinHTTP, loopback targets (127.0.0.1 / localhost) bypass named
-                // proxies by default unless `<-loopback>` is specified. Since NO_PROXY was
-                // already evaluated above, ensure explicit/env proxies also apply to loopback.
+                // On Windows, `nyquest-backend-winhttp` formats `http=<val>;https=<val>` for
+                // `WinHttpOpen`, which expects `host[:port]` without a `http://` scheme prefix,
+                // and bypasses loopback (127.0.0.1 / localhost) unless `<-loopback>` is set.
                 #[cfg(windows)]
-                let custom = custom.with_bypass("<-loopback>");
+                let custom = {
+                    let authority = proxy_url
+                        .split_once("://")
+                        .map_or(proxy_url.as_str(), |(_, rest)| rest)
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or(proxy_url.as_str())
+                        .to_string();
+                    CustomProxy::http(authority.clone())
+                        .with_https(authority)
+                        .with_bypass("<-loopback>")
+                };
+                #[cfg(not(windows))]
+                let custom = {
+                    let custom = CustomProxy::http(proxy_url.clone()).with_https(proxy_url);
+                    // On libcurl, an unset proxy_bypass lets libcurl fall back to the process
+                    // NO_PROXY environment variable. We already evaluated NO_PROXY above (and
+                    // explicit --proxy / config.toml must override NO_PROXY=*), so clear it.
+                    #[cfg(not(target_vendor = "apple"))]
+                    let custom = custom.with_bypass("");
+                    custom
+                };
                 builder = builder.custom_proxy(custom);
             }
             ResolvedProxy::None => {
