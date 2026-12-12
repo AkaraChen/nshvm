@@ -192,6 +192,11 @@ impl HttpClient {
                 // explicit --proxy / config.toml must override NO_PROXY=*), so clear it.
                 #[cfg(not(any(windows, target_vendor = "apple")))]
                 let custom = custom.with_bypass("");
+                // On Windows WinHTTP, loopback targets (127.0.0.1 / localhost) bypass named
+                // proxies by default unless `<-loopback>` is specified. Since NO_PROXY was
+                // already evaluated above, ensure explicit/env proxies also apply to loopback.
+                #[cfg(windows)]
+                let custom = custom.with_bypass("<-loopback>");
                 builder = builder.custom_proxy(custom);
             }
             ResolvedProxy::None => {
