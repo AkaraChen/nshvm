@@ -1,14 +1,24 @@
 mod common;
 
+use std::env::consts::{ARCH, OS};
 use std::fs;
+use std::io::{self, Cursor, Read};
 #[cfg(unix)]
 use std::process::Command;
 use std::process::Output;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
-use common::{spawn_release_server, text, Fixture, MockProxy, MockServer};
+use common::{build_archive, spawn_release_server, text, Fixture, MockProxy, MockServer};
+use indicatif::{MultiProgress, ProgressDrawTarget, TermLike};
+use nshvm::archive::AssetStream;
 use nshvm::config::Config;
 use nshvm::net::{HttpClient, NetworkConfig};
 use nshvm::paths::Paths;
+use nshvm::release::{ReleaseBackend, ReleaseInfo};
+use nshvm::self_update;
+use nshvm::version::Version;
 
 fn spawn_auth_server(accept_token: Option<&str>, rl_status: u16, reset_ts: u64) -> MockServer {
     let expected = accept_token.map(|t| format!("Bearer {t}"));
@@ -33,11 +43,32 @@ fn spawn_auth_server(accept_token: Option<&str>, rl_status: u16, reset_ts: u64) 
 }
 
 fn assert_clean_non_tty(out: &Output) {
-    let s = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !s.contains('\x1b') && !s.contains('\r'),
-        "progress bar polluted stdout: {s:?}"
+        !stdout.contains('\x1b') && !stdout.contains('\r'),
+        "progress bar polluted stdout: {stdout:?}"
     );
+    assert!(
+        !stderr.contains('\x1b') && !stderr.contains('\r'),
+        "progress bar leaked ANSI/CR to non-TTY stderr: {stderr:?}"
+    );
+    for stage in [
+        "Fetching checksum",
+        "Downloading ",
+        "Verifying SHA-256",
+        "Extracting ",
+        "Checking latest nshvm release",
+        "Resolving latest nsh release",
+        "Resolving LTS nsh release",
+        "Searching remote nsh releases",
+        "is not installed; installing",
+    ] {
+        assert!(
+            !stdout.contains(stage),
+            "stage log '{stage}' polluted stdout: {stdout:?}"
+        );
+    }
 }
 
 #[test]
@@ -304,8 +335,18 @@ fn concurrent_multi_version_install_succeeds_and_handles_partial_failure() {
         )
         .output()
         .unwrap();
-    assert!(out.status.success() && text(&out.stderr).is_empty());
+    assert!(out.status.success());
     assert_clean_non_tty(&out);
+    let stderr = text(&out.stderr);
+    for ver in ["v0.8.0", "v0.9.0", "v0.10.0"] {
+        assert!(
+            stderr.contains(&format!("{ver}: Fetching checksum"))
+                && stderr.contains(&format!("{ver}: Downloading "))
+                && stderr.contains(&format!("{ver}: Verifying SHA-256"))
+                && stderr.contains(&format!("{ver}: Extracting ")),
+            "missing stage logs for {ver} in stderr: {stderr}"
+        );
+    }
 
     let lines: Vec<String> = text(&out.stdout).lines().map(str::to_string).collect();
     assert_eq!(lines.len(), 3);
@@ -356,4 +397,291 @@ fn concurrent_multi_version_install_succeeds_and_handles_partial_failure() {
         .unwrap()
         .flatten()
         .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-")));
+}
+
+#[derive(Debug)]
+struct RecordingTerm {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl TermLike for RecordingTerm {
+    fn width(&self) -> u16 {
+        120
+    }
+
+    fn move_cursor_up(&self, _n: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn move_cursor_down(&self, _n: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn move_cursor_right(&self, _n: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn move_cursor_left(&self, _n: usize) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        self.lines.lock().unwrap().push(s.to_string());
+        Ok(())
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        self.lines.lock().unwrap().push(s.to_string());
+        Ok(())
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SlowReader {
+    inner: Cursor<Vec<u8>>,
+    delay: Duration,
+    chunk_size: usize,
+}
+
+impl Read for SlowReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = buf.len().min(self.chunk_size);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n > 0 && !self.delay.is_zero() {
+            thread::sleep(self.delay);
+        }
+        Ok(n)
+    }
+}
+
+struct MemoryReleaseBackend {
+    version: Version,
+    asset: String,
+    archive: Vec<u8>,
+    sha256_line: String,
+    report_len: bool,
+    read_delay: Duration,
+}
+
+impl ReleaseBackend for MemoryReleaseBackend {
+    fn fetch_release_infos(&self, _limit: usize) -> nshvm::Result<Vec<ReleaseInfo>> {
+        Ok(vec![ReleaseInfo {
+            version: self.version.clone(),
+            is_lts: false,
+        }])
+    }
+
+    fn open_asset(&self, _version: &Version, file: &str) -> nshvm::Result<AssetStream> {
+        if file == format!("{}.sha256", self.asset) {
+            let data = self.sha256_line.as_bytes().to_vec();
+            let len = Some(data.len() as u64);
+            Ok(AssetStream {
+                reader: Box::new(Cursor::new(data)),
+                len,
+            })
+        } else if file == self.asset {
+            let len = self.report_len.then_some(self.archive.len() as u64);
+            let reader: Box<dyn Read + Send + Sync> = if self.read_delay.is_zero() {
+                Box::new(Cursor::new(self.archive.clone()))
+            } else {
+                Box::new(SlowReader {
+                    inner: Cursor::new(self.archive.clone()),
+                    delay: self.read_delay,
+                    chunk_size: (self.archive.len() / 3).max(1),
+                })
+            };
+            Ok(AssetStream { reader, len })
+        } else {
+            anyhow::bail!("unexpected asset: {file}");
+        }
+    }
+}
+
+#[test]
+fn self_update_uses_progress_bar_with_known_and_unknown_content_length() {
+    let f = Fixture::new();
+    let target = f.bin_dir.join(self_update::bin_name_for(OS));
+    fs::write(&target, b"old nshvm").unwrap();
+
+    // 1. Known Content-Length -> determinate progress bar path
+    let (asset, archive, sha) = build_archive("nshvm", "2.0.0", false);
+    let backend = MemoryReleaseBackend {
+        version: Version::parse("2.0.0").unwrap(),
+        asset: asset.clone(),
+        archive,
+        sha256_line: format!("{sha}  {asset}\n"),
+        report_len: true,
+        read_delay: Duration::from_millis(25),
+    };
+    let rendered = Arc::new(Mutex::new(Vec::new()));
+    let term = RecordingTerm {
+        lines: Arc::clone(&rendered),
+    };
+    let mp =
+        MultiProgress::with_draw_target(ProgressDrawTarget::term_like_with_hz(Box::new(term), 60));
+    let out = self_update::run_with_multi(
+        &backend,
+        Version::parse("1.0.0").unwrap(),
+        &target,
+        OS,
+        ARCH,
+        false,
+        None,
+        Some(&mp),
+    )
+    .unwrap();
+    assert!(out.contains("Updated nshvm from v1.0.0 to v2.0.0"));
+    let joined = rendered.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("Checking latest nshvm release...")
+            && joined.contains("v2.0.0: Fetching checksum")
+            && joined.contains("v2.0.0: Downloading ")
+            && joined.contains("v2.0.0: Verifying SHA-256")
+            && joined.contains("v2.0.0: Extracting ")
+            && joined.contains("v2.0.0: Installing "),
+        "missing stage logs in rendered output: {joined}"
+    );
+    assert!(
+        joined.contains("v2.0.0") && joined.contains('%') && joined.contains('['),
+        "expected determinate progress bar rendering for self-update, got: {joined}"
+    );
+
+    // 2. Missing Content-Length -> spinner path with steady tick
+    let (asset2, archive2, sha2) = build_archive("nshvm", "2.1.0", false);
+    let spinner_backend = MemoryReleaseBackend {
+        version: Version::parse("2.1.0").unwrap(),
+        asset: asset2.clone(),
+        archive: archive2,
+        sha256_line: format!("{sha2}  {asset2}\n"),
+        report_len: false,
+        read_delay: Duration::from_millis(60),
+    };
+    let spinner_rendered = Arc::new(Mutex::new(Vec::new()));
+    let spinner_term = RecordingTerm {
+        lines: Arc::clone(&spinner_rendered),
+    };
+    let spinner_mp = MultiProgress::with_draw_target(ProgressDrawTarget::term_like_with_hz(
+        Box::new(spinner_term),
+        60,
+    ));
+    let out2 = self_update::run_with_multi(
+        &spinner_backend,
+        Version::parse("2.0.0").unwrap(),
+        &target,
+        OS,
+        ARCH,
+        false,
+        Some("2.1.0"),
+        Some(&spinner_mp),
+    )
+    .unwrap();
+    assert!(out2.contains("Updated nshvm from v2.0.0 to v2.1.0"));
+    let joined2 = spinner_rendered.lock().unwrap().join("\n");
+    assert!(
+        joined2.contains("v2.1.0: Fetching checksum")
+            && joined2.contains("v2.1.0: Downloading ")
+            && joined2.contains("v2.1.0: Verifying SHA-256")
+            && joined2.contains("v2.1.0: Extracting ")
+            && joined2.contains("v2.1.0: Installing "),
+        "missing stage logs in spinner output: {joined2}"
+    );
+    assert!(
+        joined2.contains("v2.1.0") && !joined2.contains('%') && joined2.contains("/s)"),
+        "expected spinner progress rendering without percent bar, got: {joined2}"
+    );
+}
+
+#[test]
+fn status_logs_go_to_stderr_without_polluting_stdout_across_install_use_and_self_update() {
+    let f = Fixture::new();
+    let srv = spawn_release_server("nsh", &[("0.8.0", false), ("0.9.0", false)]);
+
+    // 1. `install --latest`: remote resolution + download pipeline logged to stderr, stdout clean
+    let inst = f
+        .run_base(&["install", "--latest"], &srv.url())
+        .output()
+        .unwrap();
+    assert!(inst.status.success());
+    assert_clean_non_tty(&inst);
+    let inst_stderr = text(&inst.stderr);
+    assert!(
+        inst_stderr.contains("Resolving latest nsh release...")
+            && inst_stderr.contains("v0.9.0: Fetching checksum")
+            && inst_stderr.contains("v0.9.0: Downloading ")
+            && inst_stderr.contains("v0.9.0: Verifying SHA-256")
+            && inst_stderr.contains("v0.9.0: Extracting ")
+            && inst_stderr.contains("v0.9.0: Installing..."),
+        "install stderr: {inst_stderr}"
+    );
+    assert!(text(&inst.stdout).contains("Installed nsh v0.9.0"));
+
+    // 2. `use` triggering auto-install: logs to stderr, stdout has only install/use summary
+    let use_auto = f.run_base(&["use", "0.8.0"], &srv.url()).output().unwrap();
+    assert!(use_auto.status.success());
+    assert_clean_non_tty(&use_auto);
+    let use_stderr = text(&use_auto.stderr);
+    assert!(
+        use_stderr.contains("nsh v0.8.0 is not installed; installing...")
+            && use_stderr.contains("v0.8.0: Fetching checksum")
+            && use_stderr.contains("v0.8.0: Downloading ")
+            && use_stderr.contains("v0.8.0: Verifying SHA-256")
+            && use_stderr.contains("v0.8.0: Extracting ")
+            && use_stderr.contains("v0.8.0: Installing..."),
+        "use auto-install stderr: {use_stderr}"
+    );
+    let use_stdout = text(&use_auto.stdout);
+    assert!(use_stdout.contains("Installed nsh v0.8.0") && use_stdout.contains("Using nsh v0.8.0"));
+
+    // 3. `use` for already-installed version: stderr remains completely empty
+    let use_cached = f.run_base(&["use", "0.8.0"], &srv.url()).output().unwrap();
+    assert!(use_cached.status.success());
+    assert!(
+        text(&use_cached.stderr).is_empty(),
+        "unexpected stderr for already-installed use: {}",
+        text(&use_cached.stderr)
+    );
+    assert!(text(&use_cached.stdout).contains("Using nsh v0.8.0"));
+
+    // 4. `self-update --check` and `self-update`: stderr has stage logs, stdout stays clean
+    let self_srv = spawn_release_server("nshvm", &[("9.0.0", false)]);
+    let target = f.bin_dir.join(self_update::bin_name_for(OS));
+    fs::write(&target, b"old nshvm").unwrap();
+
+    let chk = f
+        .cmd(&["self-update", "--check"])
+        .env("NSHVM_SELF_UPDATE_BASE", self_srv.url())
+        .env("NSHVM_SELF_UPDATE_TARGET", &target)
+        .output()
+        .unwrap();
+    assert!(chk.status.success());
+    assert_clean_non_tty(&chk);
+    assert!(text(&chk.stderr).contains("Checking latest nshvm release..."));
+    assert!(text(&chk.stdout).contains("Update available: nshvm"));
+
+    let upd = f
+        .cmd(&["self-update"])
+        .env("NSHVM_SELF_UPDATE_BASE", self_srv.url())
+        .env("NSHVM_SELF_UPDATE_TARGET", &target)
+        .output()
+        .unwrap();
+    assert!(upd.status.success());
+    assert_clean_non_tty(&upd);
+    let upd_stderr = text(&upd.stderr);
+    assert!(
+        upd_stderr.contains("Checking latest nshvm release...")
+            && upd_stderr.contains("v9.0.0: Fetching checksum")
+            && upd_stderr.contains("v9.0.0: Downloading ")
+            && upd_stderr.contains("v9.0.0: Verifying SHA-256")
+            && upd_stderr.contains("v9.0.0: Extracting ")
+            && upd_stderr.contains("v9.0.0: Installing "),
+        "self-update stderr: {upd_stderr}"
+    );
+    assert!(text(&upd.stdout).contains("Updated nshvm from"));
 }
